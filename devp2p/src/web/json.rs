@@ -1,0 +1,298 @@
+//! Hand-rolled JSON writer for the observer snapshot. No external dependencies — the snapshot
+//! structs map straightforwardly to JSON objects/arrays; no generic reflection is needed.
+
+use std::sync::atomic::Ordering;
+
+use crate::eth::observer::{ActivitySnapshot, TIP_LABELS};
+use crate::eth::pool::{CensusSummary, CensusView, PoolSnapshot, PoolView, SpreadView};
+use crate::web::{DiscoveryStats, Peers};
+
+pub fn write_snapshot(
+    mempool: &ActivitySnapshot,
+    liquidity: &PoolSnapshot,
+    peers: &Peers,
+    discovery: &DiscoveryStats,
+    chains: &[(&str, PoolSnapshot)],
+) -> String {
+    let mut s = String::with_capacity(4096);
+    s.push('{');
+
+    // --- mempool ---
+    s.push_str("\"mempool\":{");
+    kv_u64(&mut s, "total", mempool.total);
+    s.push(',');
+    kv_f64(&mut s, "total_eth", mempool.total_eth);
+    s.push(',');
+    kv_pairs_u64(&mut s, "by_venue", &mempool.by_venue);
+    s.push(',');
+    kv_pairs_u64(&mut s, "by_type", &mempool.by_type);
+    s.push(',');
+    // tips: array of [count, label] objects so the frontend can label bars
+    s.push_str("\"tips\":[");
+    for (i, count) in mempool.tips.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str("{\"label\":");
+        str_val(&mut s, TIP_LABELS[i]);
+        s.push_str(",\"count\":");
+        s.push_str(&count.to_string());
+        s.push('}');
+    }
+    s.push_str("],");
+    kv_pairs_u64(&mut s, "by_peer", &mempool.by_peer);
+    s.push('}');
+
+    s.push(',');
+
+    // --- liquidity ---
+    s.push_str("\"liquidity\":{");
+    kv_u64(&mut s, "blocks_followed", liquidity.blocks_followed);
+    s.push(',');
+    kv_u64(&mut s, "head", liquidity.head);
+    s.push(',');
+    s.push_str("\"pools\":[");
+    for (i, p) in liquidity.pools.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        pool_view(&mut s, p);
+    }
+    s.push_str("],\"spreads\":[");
+    for (i, sp) in liquidity.spreads.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        spread_view(&mut s, sp);
+    }
+    s.push_str("],");
+    census_obj(&mut s, &liquidity.census);
+    s.push('}');
+
+    s.push(',');
+
+    // --- peers ---
+    {
+        let registry = peers.lock().unwrap();
+        let mut by_chain: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+        let mut by_client: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        for info in registry.values() {
+            *by_chain.entry(info.chain).or_default() += 1;
+            *by_client.entry(client_family(&info.client).to_string()).or_default() += 1;
+        }
+        let mut chains: Vec<_> = by_chain.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        chains.sort_by_key(|b| std::cmp::Reverse(b.1));
+        let mut clients: Vec<_> = by_client.into_iter().collect();
+        clients.sort_by_key(|b| std::cmp::Reverse(b.1));
+
+        s.push_str("\"peers\":{");
+        kv_pairs_u64(&mut s, "by_chain", &chains);
+        s.push(',');
+        kv_pairs_u64(&mut s, "by_client", &clients);
+        s.push('}');
+    }
+
+    s.push(',');
+
+    // --- discovery ---
+    s.push_str("\"discovery\":{");
+    kv_usize(&mut s, "active", discovery.active.load(Ordering::Relaxed));
+    s.push(',');
+    kv_usize(&mut s, "queued", discovery.queued.load(Ordering::Relaxed));
+    s.push(',');
+    kv_usize(&mut s, "dialed", discovery.dialed.load(Ordering::Relaxed));
+    s.push('}');
+
+    s.push(',');
+
+    // --- chains (non-mainnet, WebSocket-ingested) ---
+    s.push_str("\"chains\":[");
+    for (i, (name, snap)) in chains.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        chain_snapshot(&mut s, name, snap);
+    }
+    s.push(']');
+
+    s.push('}');
+    s
+}
+
+fn chain_snapshot(s: &mut String, name: &str, snap: &PoolSnapshot) {
+    s.push('{');
+    kv_str(s, "name", name);
+    s.push(',');
+    kv_u64(s, "blocks_followed", snap.blocks_followed);
+    s.push(',');
+    kv_u64(s, "head", snap.head);
+    s.push(',');
+    s.push_str("\"pools\":[");
+    for (i, p) in snap.pools.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        pool_view(s, p);
+    }
+    s.push_str("],\"spreads\":[");
+    for (i, sp) in snap.spreads.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        spread_view(s, sp);
+    }
+    s.push_str("],");
+    census_obj(s, &snap.census);
+    s.push('}');
+}
+
+// --- helpers ---
+
+fn census_obj(s: &mut String, c: &CensusSummary) {
+    s.push_str("\"census\":{");
+    kv_usize(s, "pools", c.pools);
+    s.push(',');
+    kv_usize(s, "v2", c.v2);
+    s.push(',');
+    kv_usize(s, "v3", c.v3);
+    s.push(',');
+    kv_u64(s, "events", c.events);
+    s.push(',');
+    s.push_str("\"top\":[");
+    for (i, t) in c.top.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        census_view(s, t);
+    }
+    s.push_str("]}");
+}
+
+fn census_view(s: &mut String, t: &CensusView) {
+    s.push('{');
+    kv_str(s, "address", &t.address);
+    s.push(',');
+    kv_str(s, "kind", t.kind);
+    s.push(',');
+    kv_f64(s, "raw_price", t.raw_price);
+    s.push(',');
+    kv_u64(s, "updates", t.updates);
+    s.push(',');
+    kv_u64(s, "blocks_active", t.blocks_active);
+    s.push(',');
+    kv_u64(s, "last_block", t.last_block);
+    s.push('}');
+}
+
+fn pool_view(s: &mut String, p: &PoolView) {
+    s.push('{');
+    kv_str(s, "label", &p.label);
+    s.push(',');
+    kv_str(s, "base", &p.base);
+    s.push(',');
+    kv_str(s, "quote", &p.quote);
+    s.push(',');
+    kv_f64(s, "price", p.price);
+    s.push(',');
+    kv_f64(s, "delta", p.delta);
+    s.push(',');
+    kv_u64(s, "fee_bps", p.fee_bps as u64);
+    s.push(',');
+    kv_u64(s, "updates", p.updates);
+    s.push(',');
+    kv_u64(s, "last_block", p.last_block);
+    s.push('}');
+}
+
+fn spread_view(s: &mut String, sp: &SpreadView) {
+    s.push('{');
+    kv_str(s, "base", &sp.base);
+    s.push(',');
+    kv_str(s, "quote", &sp.quote);
+    s.push(',');
+    kv_f64(s, "abs", sp.abs_price);
+    s.push(',');
+    kv_f64(s, "bps", sp.bps);
+    s.push(',');
+    s.push_str("\"venues\":");
+    s.push_str(&sp.venues.to_string());
+    s.push('}');
+}
+
+fn kv_u64(s: &mut String, key: &str, val: u64) {
+    str_key(s, key);
+    s.push_str(&val.to_string());
+}
+
+fn kv_usize(s: &mut String, key: &str, val: usize) {
+    str_key(s, key);
+    s.push_str(&val.to_string());
+}
+
+fn kv_f64(s: &mut String, key: &str, val: f64) {
+    str_key(s, key);
+    // avoid NaN/Inf which are not valid JSON
+    if val.is_finite() {
+        s.push_str(&format!("{val:.6}"));
+    } else {
+        s.push('0');
+    }
+}
+
+fn kv_str(s: &mut String, key: &str, val: &str) {
+    str_key(s, key);
+    str_val(s, val);
+}
+
+fn kv_pairs_u64(s: &mut String, key: &str, pairs: &[(String, u64)]) {
+    str_key(s, key);
+    s.push('[');
+    for (i, (name, count)) in pairs.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push('[');
+        str_val(s, name);
+        s.push(',');
+        s.push_str(&count.to_string());
+        s.push(']');
+    }
+    s.push(']');
+}
+
+fn str_key(s: &mut String, key: &str) {
+    s.push('"');
+    s.push_str(key);
+    s.push_str("\":");
+}
+
+fn str_val(s: &mut String, val: &str) {
+    s.push('"');
+    for c in val.chars() {
+        match c {
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            '\n' => s.push_str("\\n"),
+            '\r' => s.push_str("\\r"),
+            c => s.push(c),
+        }
+    }
+    s.push('"');
+}
+
+fn client_family(client: &str) -> &'static str {
+    let c = client.to_ascii_lowercase();
+    if c.contains("geth") {
+        "Geth"
+    } else if c.contains("nethermind") {
+        "Nethermind"
+    } else if c.contains("besu") {
+        "Besu"
+    } else if c.contains("erigon") {
+        "Erigon"
+    } else if c.contains("reth") {
+        "Reth"
+    } else {
+        "other"
+    }
+}

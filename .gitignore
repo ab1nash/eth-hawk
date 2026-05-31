@@ -1,0 +1,43 @@
+# Reference papers (large binaries)
+*.pdf
+
+# Rust
+target/*
+target/
+
+# Node / Vite (observer-ui)
+node_modules/
+dist/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets / local env
+.env
+.env.*
+
+# Observer runtime (devp2p peer cache, cwd-relative)
+peers_cache.txt
+
+# Analysis outputs (sample.py, watch.sh, analyze.py)
+analysis/*.log
+analysis/snapshots*.jsonl
+analysis/peers*.txt
+
+# Local cargo scratch notes
+devp2p/build.txt
+devp2p/test.txt
+devp2p/target/
+devp2p/target
+devp2p/target/*
+
+pmt/target/*
+pmt/target/
+
+# OS / editor
+.DS_Store
+*.swp
+*~

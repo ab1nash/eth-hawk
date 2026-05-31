@@ -1,0 +1,1 @@
+A simple implementation of the **Patricia Merkle Trie**. This is the fundamental hash on hash tree used in ethereum blockchain. We do not use this code anywhere. This was created only for a better conceptual understanding of ETH.
