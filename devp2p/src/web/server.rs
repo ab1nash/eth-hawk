@@ -109,11 +109,12 @@ async fn one_shot(mut stream: TcpStream, shared: WebShared) {
 
 fn build_snapshot_json(shared: &WebShared) -> String {
     let mempool = shared.activity.lock().unwrap().snapshot();
+    let timesync = shared.timesync.lock().unwrap().snapshot();
     let liquidity = shared.pools.lock().unwrap().snapshot();
     let chains: Vec<(&str, _)> = shared
         .chains
         .iter()
         .map(|c| (c.spec.name, c.state.lock().unwrap().snapshot()))
         .collect();
-    json::write_snapshot(&mempool, &liquidity, &shared.peers, &shared.discovery, &chains)
+    json::write_snapshot(&mempool, &timesync, &liquidity, &shared.peers, &shared.discovery, &chains)
 }

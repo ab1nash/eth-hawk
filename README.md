@@ -50,10 +50,16 @@ The project has moved past Hummingbot and now runs a custom Rust observer that t
 │              └──────────┬─────────────────────┘                     │
 │                         ▼                                           │
 │              eth/pool.rs  ─  PoolState                              │
-│                │  Catalog trait (per-chain metadata seam)           │
+│                │  Catalog trait (static + runtime overlay)          │
 │                │  curated pools → priced PoolView                   │
 │                │  all pools     → census (catalog-free inventory)   │
+│                │  per-pair       DecayTracker (edges + half-life)   │
 │                ▼                                                     │
+│   eth/resolver.rs        eth/ledger.rs        eth/endpoint.rs       │
+│   batched Multicall3     append-only CSV       endpoint rotation,   │
+│   token/pool ID,         per-chain, for        jittered backoff,    │
+│   layered catalog        offline decay         scope rotation       │
+│                                                                     │
 │              web/  ─  SSE snapshot server (:8080)                   │
 │                hand-rolled JSON, zero extra crates                  │
 └─────────────────────────────────────────────────────────────────────┘
@@ -61,12 +67,14 @@ The project has moved past Hummingbot and now runs a custom Rust observer that t
           ┌───────────────▼───────────────┐
           │  observer-ui  (React / Vite)  │
           │  :5173                        │
-          │  • Mainnet tab  (mempool,      │
-          │    devp2p peers, V2/V3 prices) │
+          │  • Mainnet tab  (mempool,     │
+          │    devp2p peers, V2/V3 prices)│
           │  • Multi-Chain tab            │
           │    – Pool Census (all pools)  │
           │    – Priced venues + spreads  │
           │    – Cross-chain price matrix │
+          │    – Spread Decay (sortable)  │
+          │    – Edge Geometry (scatter)  │
           └───────────────────────────────┘
 ```
 
@@ -106,15 +114,25 @@ Gated, observe-only. No execution until we understand the data.
 - Catalog-free census records **every** pool emitting Sync/V3-Swap — long tail, no liquidity bias.
 - Dashboard Multi-Chain tab: Pool Census panel (all discovered pools), cross-chain price matrix, spread sparklines.
 
-### 🔲 Iteration 3 — Token resolution (next)
-- `eth_call token0() / token1() / decimals()` for census pools.
-- High-activity discovered pools auto-promote to the priced view without manual curation.
-- Goal: real pair labels (AERO/USDC, not `0x5ec8…`) and comparable prices across the long tail.
+### ✅ Iteration 3 — Token resolution (done)
+- `eth_call token0() / token1() / fee() / decimals() / symbol()` for census pools, batched via Multicall3 (`aggregate3` with `allowFailure=true`).
+- New `eth/resolver.rs`: one task per chain, dedicated WebSocket, monotonic-id JSON-RPC. Hand-rolled ABI primitives in `eth/abi.rs` (no extra crates).
+- High-activity discovered pools auto-promote: at `OBSERVER_RESOLVE_MIN_UPDATES` updates, `PoolState.observe()` enqueues the address; on resolution the layered catalog overlays the static one, so the very next swap gets priced.
+- Disk cache `cache/resolved-<chain>.txt` survives restarts.
+- Knobs: `OBSERVER_RESOLVE=0` to disable, `OBSERVER_RESOLVE_MIN_UPDATES`, `OBSERVER_RESOLVE_BATCH`, `OBSERVER_RESOLVE_INTERVAL_MS`, `OBSERVER_RESOLVE_RETRY_COOLDOWN`, `OBSERVER_RESOLVE_CACHE_DIR`, plus the per-chain `OBSERVER_WS_<NAME>` (re-used by the resolver socket).
 
-### 🔲 Iteration 4 — Price decay measurement
-- For each observed edge: how many blocks does it persist before closing?
-- Tests the thesis that long-tail L2 mispricings last 10–20 blocks on public RPC.
-- Output: per-pool decay curves, chain-by-chain comparison.
+### ✅ Iteration 4 — Price decay measurement (done)
+- In-memory `DecayTracker` per address-pair (`eth/pool.rs`): rolling 30-sample
+  spread history, 50-edge closed-edge ring, `samples` (evidence count) and
+  `last_change_ms` (recency). Stale trackers (no ≥ 2-venue activity for 5 min)
+  are evicted.
+- Address-keyed grouping kills symbol-collision phantom pairs (USDC.e vs native USDC,
+  multiple "ARB"s); colliding display labels get a short two-address hex tag.
+- Append-only CSV ledger per chain (`eth/ledger.rs`); `analysis/decay.py` does
+  block-level offline half-life computation, stdlib only.
+- Dashboard: sortable Spread Decay table (Obs + Age columns, 3-tier freshness
+  colouring); Edge Geometry scatter (median bps × half-life × edge count,
+  log-log, hover + click-to-pin interactions, collision-aware labels).
 
 ### 🔲 Iteration 5 — Cross-chain discrepancy (netted)
 - Same asset on 2+ chains: measure raw spread, then net against realistic bridge cost / time.
@@ -130,7 +148,9 @@ Only after Iterations 3–5 produce clear, repeatable edges. Constraints: L2-onl
 
 | Doc | What's in it |
 |-----|-------------|
-| [`devp2p/DISCOVERY.md`](devp2p/DISCOVERY.md) | Low-level design of the discv4 discovery backend: wire protocol, packet framing, bonding state machine, ENR filter design, sequence diagrams, experiments, trade-offs, future work. |
+| [`docs/DISCOVERY_HLD.md`](docs/DISCOVERY_HLD.md) | High-level design: observation model per chain, two-layer price model (census + priced), data flow, module map, design principles, what we explicitly don't do. |
+| [`docs/DISCOVERY_LLD.md`](docs/DISCOVERY_LLD.md) | Low-level design: task topology, RLPx + discv4 protocol details, event decoder, `PoolState` internals, ingester / resolver / decay state machines, endpoint pool + scope rotation, web layer. |
+| [`devp2p/DISCOVERY.md`](devp2p/DISCOVERY.md) | Focused low-level design of the discv4 discovery backend: packet framing, bonding state machine, ENR filter design, sequence diagrams. |
 | [`analysis/plan.md`](analysis/plan.md) | Multi-chain observation plan: architectural pivot rationale, per-chain data availability table, DEX coverage, cross-chain framing, iteration roadmap, non-goals. |
 
 ---
@@ -172,3 +192,6 @@ Only after Iterations 3–5 produce clear, repeatable edges. Constraints: L2-onl
 | 2026-06-01 | Multi-chain pivot (plan Iteration 2): observe non-mainnet chains over public WebSocket RPC, since L2s have no p2p mempool. New `eth/ingest.rs` subscribes to `eth_subscribe(newHeads + logs)` and reuses the existing `receipt::decode_event` + `PoolState` price math via a small per-chain `Catalog` seam (`eth/chains.rs`); mainnet stays on devp2p, untouched (default `Catalog` = `labels`). Added Base (Uniswap V3 + Aerodrome Slipstream WETH/USDC) and a `chains[]` snapshot section. Live result: both venues priced, cross-venue spread ~0.7 bps. Finding: `publicnode` honors `newHeads` and the log *address* filter only intermittently (topic filters are ignored), so the ingester filters by address and the decoder drops non-Sync/V3-Swap logs; `OBSERVER_WS_FILTER={}` (unfiltered) is the reliable fallback there, and `OBSERVER_WS_BASE` points at a self-hosted/better node. |
 | 2026-06-01 | Added Arbitrum + Optimism `ChainSpec`s (native-USDC Uniswap V3 WETH/USDC, standard V3 `Swap`). Finding: `publicnode` withholds `logs` subscriptions entirely on some L2s (serves only `newHeads`) — fatal for a log-driven observer; switched default endpoints to drpc/tenderly, which stream the full firehose (Base ~280 logs/s, Arbitrum ~24/s). Optimism publicnode delivers zero logs even unfiltered; left configured but off by default. |
 | 2026-06-01 | "Scan everything first" census (plan Iteration 2 breadth): the curated `chains.rs`/`labels` table is now an *enrichment* layer, not an allowlist. `PoolState` keeps a catalog-free `discovered` map keyed by every address emitting a Sync/V3-Swap (recorded in `update_v2/v3` before the curated-pricing attempt), so the whole AMM surface — long tail included, no liquidity bias — is inventoried; curated pools just get symbols/decimals/price on top. Ingester now defaults to **unfiltered** logs (`OBSERVER_WS_FILTER` narrows). Snapshot gains a `census` block (cardinality, V2/V3 split, events, top-by-activity) on mainnet + each chain; dashboard Multi-Chain tab shows a "Pool Census" panel. Live (~40s): mainnet 62, Base 146 (129 V3), Arbitrum 23 pools — vs 1–2 curated each. Token/decimals resolution via `eth_call` to promote discovered → priced is the Phase-2 follow-up. Census map is unbounded by design (reports its own size); cap later if RSS warrants. |
+| 2026-06-02 | Dashboard filtering + sorting: Multi-Chain tab gains a compact two-row filter bar (chain chips, kind toggle, free-text search, min-spread threshold, cross-chain-only + resolved-only toggles) and a sortable "Most active pools" table with column tooltips, freshness dots, and "show more" pagination cycling through 16 → 50 → 200 → all. `overflow-x: hidden` added to the root container so horizontal overflow in narrow/embedded Chromium viewports (e.g. Cursor IDE preview) does not kill vertical scrolling; filter bar split into two explicit rows so it stays coherent below ~600 px without flex-wrap fighting. |
+| 2026-06-02 | Reliability pass after a soak-test wedge (drpc rate-limit + synchronized retries starving the runtime). Address-keyed spread + decay grouping in `pool.rs` so colliding tickers (USDC.e vs native-USDC, multiple "ARB"s) stop fusing into phantom pairs; the display label gets a short two-address hex tag only when two address-pairs would otherwise render the same string. Stale `DecayTracker` eviction (5-min idle) so pairs that fall below 2 active venues stop showing as ghost rows. New shared `eth/endpoint.rs`: `EndpointPool` (cyclic per-chain WS URL list, advances on failure, resets on a healthy session ≥ 5 min), `jittered_backoff` (±25 % so chains don't lock-step into the same rate-limit window), `parse_scope_rotation`. `ChainSpec` now carries `default_ws_list: &'static [&'static str]` (drpc + publicnode + native gateway per L2; both ingester and resolver use it). Resolver default pacing relaxed 500 ms → 2000 ms (= ~15 resolutions/s sustained at batch=30) — irrelevant for measurement and long-tail edges, opt back in via `OBSERVER_RESOLVE_INTERVAL_MS`. Optional subscription-scope rotation: `OBSERVER_WS_SCOPE_ROTATION=50:10` flips the logs subscription between the full firehose and a curated-only filter on a 60 s cycle, mid-session, by `eth_unsubscribe` + new `eth_subscribe`. Live verification: Base auto-rolled drpc → publicnode on first 429, Arbitrum and Base both cycled `scope -> filtered / -> unfiltered`, decay-row duplicates went 2 → 0. New dashboard panel `EdgeGeometryPanel` (SVG scatter: median peak bps × median half-life × edge count, colored by chain) lands the long-tail visualization. Skipped: free-tier API keys (defeats the point), self-hosted node (deferred), split ingester/resolver endpoints (no benefit over rotation). |
+| 2026-06-02 | Iteration 3 — token-ID resolution + auto-promotion. New `eth/resolver.rs` (per-chain task, dedicated WS, monotonic-id JSON-RPC) + `eth/abi.rs` (hand-rolled keccak-4 selectors, `aggregate3` encode/decode, string-then-bytes32 symbol fallback — no extra crates beyond `sha3`/`serde_json` already present). `PoolState` gains a layered catalog: a runtime `resolved_pools`/`resolved_tokens` overlay consulted before the static `Catalog`, populated by `register_pool`/`register_token`. `observe()` enqueues any non-curated address that crosses `OBSERVER_RESOLVE_MIN_UPDATES` (default 2) on a `mpsc` to the resolver; the resolver batches up to `OBSERVER_RESOLVE_BATCH` pools per Multicall3 `aggregate3` (default 30), runs two phases per cycle (token0/token1/fee, then decimals/symbol for newly seen tokens), `allowFailure=true` per call so V2 pools (no `fee()`, defaulted to 30 bps) and bytes32-symbol tokens (MKR-style) degrade gracefully. Fee decoded as hundredths-of-a-bip ÷ 100 → bps. Disk cache `cache/resolved-<chain>.txt` is one record per line (token / pool), loaded *before* tasks spawn so re-runs skip resolution. Three-strike failure cap → permafail set. Snapshot adds `census.resolved/unresolved/pending` plus a per-pool `pair` label; UI shows "Resolved" + "Pending" columns and a "Pair" column in the most-active-pools table. Live smoke (~75 s, fresh cache): 207 resolutions — mainnet 56/205 (devp2p path, real long-tail labels: WETH/ASTEROID, WETH/DOGEA, WETH/LQTY, USDC/USDT 30bps), Base 97/186 (CTR, ZORA, BNKR, PESHI, USDbC), Arbitrum 61/143 (ARB, PENDLE, ZRO, weETH, tBTC, cbBTC). Caveat: a single drpc.org WS endpoint can hit rate-limit when ingester + resolver share it (Base saw "Too many request"); cache warm-up + per-chain `OBSERVER_WS_<NAME>` override are the safety valves. |

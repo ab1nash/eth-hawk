@@ -33,6 +33,8 @@ devp2p/test.txt
 devp2p/target/
 devp2p/target
 devp2p/target/*
+devp2p/cache
+devp2p/ledger
 
 pmt/target/*
 pmt/target/

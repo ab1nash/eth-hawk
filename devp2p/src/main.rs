@@ -19,8 +19,9 @@ use tokio::time::{interval, timeout};
 use devp2p::discv4::{self, Candidate, Seed};
 use devp2p::eth::observer::Activity;
 use devp2p::eth::pool::PoolState;
+use devp2p::eth::timesync::TimeSync;
 use devp2p::eth::protocol::{mainnet_fork_hash, status_payload, STATUS};
-use devp2p::eth::{chain, chains, ingest, session};
+use devp2p::eth::{chain, chains, ingest, ledger, resolver, session};
 use devp2p::peer_cache::{self, CachedPeer};
 use devp2p::rlp;
 use devp2p::rlpx::handshake::Handshake;
@@ -36,6 +37,8 @@ type GoodPeers = Arc<Mutex<BTreeMap<[u8; 64], (Ipv4Addr, u16)>>>;
 #[derive(Clone)]
 struct Shared {
     activity: Arc<Mutex<Activity>>,
+    /// First-seen latency gauge over mempool announcements (observational only).
+    timesync: Arc<Mutex<TimeSync>>,
     pools: Arc<Mutex<PoolState>>,
     /// True while some session is acting as the (single) chain follower.
     chain_taken: Arc<AtomicBool>,
@@ -59,7 +62,7 @@ const BOOTNODES: &[(&str, &str)] = &[
     ("4aeb4ab6c14b23e2c4cfdce879c04b0748a20d8e9b59e25ded2a08143e265c6c25936e74cbc8e641e3312ca288673d91f2f93f8e277de3cfa444ecdaaf982052", "157.90.35.166:30303"),
 ];
 
-const MAX_SESSIONS: usize = 24;
+const MAX_SESSIONS: usize = 32;
 const REPORT_INTERVAL: Duration = Duration::from_secs(20);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
@@ -111,6 +114,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let shared = Shared {
         activity: Arc::new(Mutex::new(Activity::default())),
+        timesync: Arc::new(Mutex::new(TimeSync::default())),
         pools: Arc::new(Mutex::new(PoolState::default())),
         chain_taken: Arc::new(AtomicBool::new(false)),
         peers: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -121,18 +125,83 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // Non-mainnet chains observed over public WebSocket RPC (eth_subscribe). One ingester task per
     // chain feeds its own PoolState; mainnet keeps flowing through the devp2p chain-follower above.
+    //
+    // Each chain also spawns a `resolver` task that fills in tokens/decimals/fee via Multicall3
+    // for pools the static catalog doesn't know — populated lazily as the census discovers them.
+    // Disabled via `OBSERVER_RESOLVE=0` (rolls back to static-only behavior).
+    let resolve_enabled = !matches!(std::env::var("OBSERVER_RESOLVE").as_deref(), Ok("0") | Ok("off") | Ok("false"));
+    let resolve_threshold: u64 = std::env::var("OBSERVER_RESOLVE_MIN_UPDATES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+
+    // Price ledger: opt-out via OBSERVER_LEDGER=0; directory via OBSERVER_LEDGER_DIR (default "ledger/").
+    let ledger_enabled = !matches!(std::env::var("OBSERVER_LEDGER").as_deref(), Ok("0") | Ok("off") | Ok("false"));
+    let ledger_dir: String = std::env::var("OBSERVER_LEDGER_DIR").unwrap_or_else(|_| "ledger".into());
+    if ledger_enabled {
+        println!("price ledger: writing to {ledger_dir}/<chain>.csv  (OBSERVER_LEDGER=0 to disable)");
+    }
+
     let chains = chains::init();
     for chain_pools in chains.iter() {
         let spec = chain_pools.spec;
         let state = chain_pools.state.clone();
-        let shutdown = shutdown_rx.clone();
-        println!("ws ingester: {} -> {}", spec.name, spec.ws_url());
-        tokio::spawn(ingest::run(spec, state, shutdown));
+
+        // Warm the pool/token caches *before* the ingester starts firing, so we don't re-resolve
+        // pools we've already seen on previous runs.
+        let warmed = resolver::warm_state_from_cache(spec, &state);
+        if warmed > 0 {
+            println!("ws ingester: {} cache restored {warmed} resolved entries", spec.name);
+        }
+
+        {
+            let mut s = state.lock().unwrap();
+            s.set_chain_name(spec.name);
+            if ledger_enabled {
+                s.install_ledger(ledger::spawn(spec.name, &ledger_dir));
+            }
+        }
+
+        if resolve_enabled {
+            let (tx, rx) = mpsc::unbounded_channel::<[u8; 20]>();
+            state.lock().unwrap().install_resolver(tx, resolve_threshold);
+            let resolver_state = state.clone();
+            let resolver_shutdown = shutdown_rx.clone();
+            tokio::spawn(resolver::run(spec, resolver_state, rx, resolver_shutdown));
+        }
+
+        let ingest_shutdown = shutdown_rx.clone();
+        println!("ws ingester: {} -> {}", spec.name, spec.ws_url_summary());
+        tokio::spawn(ingest::run(spec, state, ingest_shutdown));
+    }
+
+    // Mainnet's PoolState benefits from the same warm-cache + resolver pipeline (the devp2p
+    // chain-follower discovers tons of unknown pools via receipts). We use a synthetic chain
+    // name "Ethereum" for the cache file and skip the WebSocket-ingester wiring above.
+    {
+        let mut s = shared.pools.lock().unwrap();
+        s.set_chain_name("Ethereum");
+        if ledger_enabled {
+            s.install_ledger(ledger::spawn("Ethereum", &ledger_dir));
+        }
+    }
+    if resolve_enabled {
+        let mainnet_spec: &'static chains::ChainSpec = chains::mainnet_spec();
+        let warmed = resolver::warm_state_from_cache(mainnet_spec, &shared.pools);
+        if warmed > 0 {
+            println!("mainnet: cache restored {warmed} resolved entries");
+        }
+        let (tx, rx) = mpsc::unbounded_channel::<[u8; 20]>();
+        shared.pools.lock().unwrap().install_resolver(tx, resolve_threshold);
+        let resolver_state = shared.pools.clone();
+        let resolver_shutdown = shutdown_rx.clone();
+        tokio::spawn(resolver::run(mainnet_spec, resolver_state, rx, resolver_shutdown));
     }
 
     // Start the dashboard data server (non-fatal if port is unavailable).
     let web_shared = WebShared {
         activity: shared.activity.clone(),
+        timesync: shared.timesync.clone(),
         pools: shared.pools.clone(),
         peers: shared.peers.clone(),
         discovery: shared.discovery.clone(),
@@ -182,6 +251,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             Some(_) = sessions.join_next() => {}
             _ = report.tick() => {
                 shared.activity.lock().unwrap().print_summary();
+                shared.timesync.lock().unwrap().print_summary();
                 shared.pools.lock().unwrap().print_summary();
                 let saved = persist_peer_cache(&shared, &cache_path);
                 println!(
@@ -281,8 +351,11 @@ async fn connect(
         shared.chain_taken.store(false, Ordering::SeqCst);
         r
     } else {
-        session::run(egress, ingress, reader, writer, shared.activity.clone(), addr.clone(), shutdown)
-            .await
+        session::run(
+            egress, ingress, reader, writer, shared.activity.clone(), shared.timesync.clone(),
+            addr.clone(), shutdown,
+        )
+        .await
     };
 
     shared.peers.lock().unwrap().remove(&addr);
@@ -308,6 +381,7 @@ async fn graceful_shutdown(
         while sessions.join_next().await.is_some() {}
     }
     shared.activity.lock().unwrap().print_summary();
+    shared.timesync.lock().unwrap().print_summary();
     shared.pools.lock().unwrap().print_summary();
     let saved = persist_peer_cache(shared, cache_path);
     println!("saved {saved} mainnet peers to {cache_path}");

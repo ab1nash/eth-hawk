@@ -116,41 +116,77 @@ edge dataset and a funding decision.
 
 Gated; each only proceeds when the prior is measured. Hot paths stay isolated.
 
-### Iteration 2 — RPC/WS multi-chain price ingester (the architectural pivot)
-- New module: subscribe via WebSocket `eth_subscribe("logs")` + `"newHeads"` to
-  one chain (start: **Base** — cheap, fast, Aerodrome+Uniswap give cross-venue
-  pairs). Decode `Sync`/V3 `Swap` (reuse existing decoders), feed the same
-  `PoolState` shape, expose in the snapshot keyed by chain.
-- Public RPC first; document a self-host path (op-geth) for latency/no-paywall.
-- **Success:** fresh per-chain prices for ≥1 pair on Base, same fee-aware,
-  freshness-filtered analysis we run on mainnet.
+### ✅ Iteration 2 — RPC/WS multi-chain price ingester + full AMM census
+- `eth/ingest.rs`: one tokio task per chain, `eth_subscribe(logs+newHeads)` over
+  public WebSocket RPC, reusing `receipt::decode_event` + `PoolState`.
+- Base (Aerodrome + Uniswap) + Arbitrum live; Optimism configured but off
+  (drpc delivers zero logs unfiltered — leave for later).
+- Catalog-free census: every address emitting Sync/V3-Swap recorded before the
+  curated-pricing step — long tail, no liquidity bias. Live: ~62 mainnet,
+  ~146 Base, ~143 Arbitrum pools discovered in under 2 min on a warm cache.
+- Dashboard Multi-Chain tab: Pool Census panel, cross-chain price matrix,
+  spread sparklines, chain status, filter/sort bar.
 
-### Iteration 3 — Breadth: add chains + venues
-- Add Arbitrum (sequencer feed for pre-confirmation; logs for state), Optimism,
-  BSC (can reuse devp2p mempool), zkSync Era, Polygon.
-- Add Curve `TokenExchange` and ve(3,3) stable-pool math; later V4 / Trader Joe LB.
-- **Success:** per-pair fresh prices across chains/venues; a unified cross-chain
-  price table.
+### ✅ Iteration 3 — Token resolution + auto-promotion
+- `eth/abi.rs` + `eth/resolver.rs`: per-chain task, dedicated WS, batched
+  `aggregate3` Multicall3 calls for `token0/token1/fee/decimals/symbol`.
+  Hand-rolled ABI — no extra crates. `allowFailure=true` so V2 pools (no `fee()`)
+  and bytes32-symbol tokens (MKR-style) degrade gracefully.
+- Layered catalog: runtime `resolved_pools/tokens` overlay on top of the static
+  `Catalog`; non-curated pools auto-enqueue at `OBSERVER_RESOLVE_MIN_UPDATES`
+  updates. Disk cache survives restarts.
+- Live smoke (75 s, fresh cache): 207 resolutions across 3 chains; real long-tail
+  labels: WETH/ASTEROID, WETH/LQTY, ZORA, BNKR, ARB, PENDLE, weETH, cbBTC.
 
-### Iteration 4 — Intra-chain edge measurement (per chain)
-- Reuse the fresh-spread-vs-fee-floor analyzer per chain; record **MAV**
-  (max per discrepancy, not per-block sum — avoids ~5× overcount) and decay
-  (how many blocks an edge persists). Long-tail focus.
-- **Success:** an honest per-chain dataset: where, how often, how big, how long
-  edges clear fees+gas — testing the 10–20-block persistence thesis on our data.
+### ✅ Iteration 4 — Intra-chain edge measurement (per chain)
+- `PoolState` carries a per-pair `DecayTracker` (in-memory, address-keyed so
+  bridged vs native token variants don't collide into phantom pairs). Each
+  second of live tracking pushes one sample; an "edge" is a run of seconds with
+  spread > fee floor, closed edges store `(duration, peak_bps)` in a 50-deep
+  ring buffer. Stale trackers (no live ≥ 2-venue group for 5 min) are evicted.
+- Append-only CSV ledger (`devp2p/src/eth/ledger.rs`, one file per chain) writes
+  every priced update — wall-clock, block, chain, pair, pool, raw price, fee bps —
+  for offline block-level half-life analysis (`analysis/decay.py`, stdlib only).
+- Dashboard: live **Spread Decay** table (sortable on every column, with `Obs`
+  and `Age` columns for evidence/freshness) + **Edge Geometry** scatter plot
+  (median bps × median half-life × edge count, log-log, interactive — hover for
+  stats, click to pin a detail card). Both panels share address-keyed grouping
+  with the backend, so symbol collisions can never produce phantom rows.
+- Live data on Base + Arbitrum is now generating real edges in the 1–100 bps,
+  10s–10 min range — the 10–20-block persistence thesis is observable.
 
-### Iteration 5 — Cross-chain discrepancy measurement (no trading)
-- For the same asset priced on multiple chains, log the cross-chain spread and
-  net it against **realistic** bridge/solver cost + latency models (synchronous
-  vs async). Record would-be MAV per opportunity.
-- **Success:** a multi-day cross-chain edge dataset and a clear-eyed read on
-  whether inventory-based cross-chain arb would clear for a small operator.
+### 🔲 Iteration 5 — Cross-chain discrepancy measurement (no trading)
+- Same asset priced across 2+ chains: log the raw spread, net against a realistic
+  bridge/solver cost model (Across sync ~5-30s, Stargate async ~240s, CCTP ~15min).
+  Record would-be MAV per opportunity without ever executing.
+- We already see cross-chain spreads in the price matrix; this iteration makes the
+  measurement rigorous: timestamps aligned to block finality, cost subtracted,
+  "actionable gap" flagged.
+- **Decision gate:** if multi-day data shows repeatable net-positive edges at
+  realistic size, this is where the inventory + execution planning starts.
 
-### Infra / reliability (alongside)
-- Promote the **Kademlia discovery routing-table** fix (mainnet peer starvation).
-- Per-chain config (RPC/WS endpoints, genesis/forkid where devp2p applies, pool
-  tables with fee tiers), persisted time series per chain for cross-day compares.
-- Health/staleness monitoring per chain (sequencer stalls, RPC gaps).
+### Infra / reliability (alongside all iterations)
+- ✅ **Endpoint rotation**: `eth/endpoint.rs::EndpointPool` cycles through a
+  per-chain list of WS URLs (drpc + publicnode + native gateway). Advances on
+  session failure; resets to head after a session lasts ≥ 5 min ("healthy").
+  One provider 429'ing no longer kills the chain.
+- ✅ **Jittered backoff**: reconnect delay has ±25 % randomness, capped at 60 s.
+  Multiple chains' retries no longer lock-step into the same rate-limit window.
+- ✅ **Scope rotation** (opt-in via `OBSERVER_WS_SCOPE_ROTATION=50:10`): mid-session,
+  the logs subscription flips between the full firehose and a curated-pool-only
+  filter on a configurable cycle. Trades discovery latency for sustained traffic.
+- ✅ **Time-series persistence**: per-chain append-only CSV (`ledger/<chain>.csv`),
+  flushed every 64 rows. Captured for the decay analyzer; SQLite deferred.
+- 🔲 **Kademlia routing table** (mainnet): replace the random-walk harvester with
+  a proper 256-bucket k-table + iterative alpha=3 lookups so mainnet peer supply
+  is stable without the ENR filter crutch.
+- 🔲 **Self-hosted nodes**: op-geth (Base/OP) + Nitro (Arbitrum) eliminate per-call
+  rate limits and give local sequencer feed access. VPS cost only; no paywall.
+- 🔲 **Mainnet over WS** (open): the devp2p chain-follower is post-Merge-fragile —
+  block gossip is sparse on EL, so the follower stalls when its block-pushing peers
+  churn out. Adding mainnet as a WS chain (same `ChainSpec` path as Base/Arbitrum)
+  would give a deterministic block clock + pool updates and keep the devp2p crate
+  for what it's still good at (mempool gossip).
 
 ---
 
@@ -167,16 +203,28 @@ Gated; each only proceeds when the prior is measured. Hot paths stay isolated.
 
 ## Open questions to resolve by observing
 
-- On L2s, with fresh prices, do long-tail / multi-hop cycles clear fees+gas, and
-  for how many blocks do they persist (does the 10–20-block thesis hold in *our*
-  data)?
-- Which chain offers the best edge-per-unit-effort for a public-infra observer
-  (Arbitrum long-tail? Base Aerodrome-vs-Uniswap? zkSync wide spreads?)?
-- How much does public-RPC latency vs a self-hosted node change what we'd catch?
-- For cross-chain: are inventory-based discrepancies large/frequent enough to
-  beat realistic bridge cost + directional risk at small size?
-- How complete is each chain's pre-confirmation view on free infra (Arbitrum
-  feed vs Base Flashblocks vs OP pending)?
+**Already partially answered:**
+- Public RPC (drpc/tenderly) does deliver the full log firehose on Base +
+  Arbitrum — ~280 logs/s and ~24/s respectively. Rate limits appear when ingester
+  + resolver share the same endpoint; a second per-chain WS URL (`OBSERVER_WS_<NAME>`)
+  is the fix, and self-hosting eliminates it entirely.
+- Token resolution via Multicall3 is practical: 207 resolutions in 75 s on a
+  cold cache; warm restarts skip all of it. Long-tail labels are useful and real.
+
+**Partially answered (Iteration 4 data, ongoing):**
+- Long-tail edges on Base + Arbitrum *do* persist for tens of seconds to minutes
+  — the Edge Geometry plot now shows clear standouts in the high-bps + high-
+  half-life corner. Whether they reliably clear fee+gas at executable size needs
+  multi-day data and a gas-cost model.
+- Which chain offers the best edge-per-unit-effort: too early. Both chains are
+  generating edges; ranking needs a stable observation window.
+
+**Still open (Iteration 5+):**
+- How much does self-hosted RPC latency vs public RPC change what we catch
+  (especially for short-lived edges < 5 blocks)?
+- For cross-chain: are the raw spreads we already see in the matrix large and
+  frequent enough to beat realistic bridge cost + directional risk at small size?
+- How complete is Base Flashblocks pre-confirmation view vs just `newHeads`?
 
 ---
 

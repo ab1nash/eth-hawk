@@ -39,18 +39,40 @@ pub struct ChainSpec {
     pub id: u64,
     /// Short display name, surfaced in the dashboard snapshot.
     pub name: &'static str,
-    /// Env var that overrides the WebSocket endpoint (so a self-hosted node can be used).
+    /// Env var that overrides the WebSocket endpoint list (comma-separated).
     pub ws_env: &'static str,
-    /// Default public WebSocket endpoint.
-    pub default_ws: &'static str,
+    /// Default public WebSocket endpoints, tried in order. The first is the primary; failures
+    /// roll the connection over to the next, then cycle back. See `eth/endpoint.rs`.
+    pub default_ws_list: &'static [&'static str],
     pub tokens: &'static [TokenRow],
     pub pools: &'static [PoolRow],
 }
 
 impl ChainSpec {
-    /// The WebSocket endpoint to dial: `ws_env` override if set, else `default_ws`.
-    pub fn ws_url(&self) -> String {
-        std::env::var(self.ws_env).unwrap_or_else(|_| self.default_ws.to_string())
+    /// All endpoints to try for this chain, in priority order. Honors a comma-separated
+    /// `OBSERVER_WS_<CHAIN>` env override; falls back to `default_ws_list`.
+    pub fn ws_urls(&self) -> Vec<String> {
+        if let Ok(raw) = std::env::var(self.ws_env) {
+            let urls: Vec<String> = raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !urls.is_empty() {
+                return urls;
+            }
+        }
+        self.default_ws_list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// Convenience for the startup banner; "<primary> (+N more)" when the list is longer than one.
+    pub fn ws_url_summary(&self) -> String {
+        let urls = self.ws_urls();
+        match urls.len() {
+            0 => "(no endpoints configured)".into(),
+            1 => urls.into_iter().next().unwrap(),
+            n => format!("{} (+{} fallback)", urls[0], n - 1),
+        }
     }
 }
 
@@ -132,6 +154,34 @@ const OPTIMISM_POOLS: &[PoolRow] = &[PoolRow {
     label: "UniV3 WETH/USDC .05%",
 }];
 
+// --- Ethereum mainnet (chain id 1) -----------------------------------------------------------
+//
+// We don't ingest mainnet over WebSocket (the devp2p chain-follower already feeds receipts), but
+// the *resolver* needs a place to send its eth_calls — Multicall3 is at the same address on every
+// chain, including mainnet. `MAINNET_SPEC` exists for that: it's used by `mainnet_spec()` only
+// (resolver task), never wired into the ingester registry. `tokens`/`pools` stay empty because
+// mainnet's static catalog lives in `labels.rs` (see `MainnetCatalog`).
+
+const MAINNET_TOKENS: &[TokenRow] = &[];
+const MAINNET_POOLS: &[PoolRow] = &[];
+
+static MAINNET_SPEC: ChainSpec = ChainSpec {
+    id: 1,
+    name: "Ethereum",
+    ws_env: "OBSERVER_WS_ETHEREUM",
+    default_ws_list: &[
+        "wss://ethereum-rpc.publicnode.com",
+        "wss://eth.drpc.org",
+    ],
+    tokens: MAINNET_TOKENS,
+    pools: MAINNET_POOLS,
+};
+
+/// Mainnet's ChainSpec — used by the resolver task only (Multicall3 endpoint + cache filename).
+pub fn mainnet_spec() -> &'static ChainSpec {
+    &MAINNET_SPEC
+}
+
 /// All non-mainnet chains the observer can run. Selection is narrowed at runtime via
 /// `OBSERVER_CHAINS` (comma-separated names); empty/unset means "all of these".
 pub static CHAINS: &[ChainSpec] = &[
@@ -143,7 +193,11 @@ pub static CHAINS: &[ChainSpec] = &[
         id: 8453,
         name: "Base",
         ws_env: "OBSERVER_WS_BASE",
-        default_ws: "wss://base.drpc.org",
+        default_ws_list: &[
+            "wss://base.drpc.org",
+            "wss://base-rpc.publicnode.com",
+            "wss://mainnet.base.org",
+        ],
         tokens: BASE_TOKENS,
         pools: BASE_POOLS,
     },
@@ -151,7 +205,10 @@ pub static CHAINS: &[ChainSpec] = &[
         id: 42161,
         name: "Arbitrum",
         ws_env: "OBSERVER_WS_ARBITRUM",
-        default_ws: "wss://arbitrum.gateway.tenderly.co",
+        default_ws_list: &[
+            "wss://arbitrum.gateway.tenderly.co",
+            "wss://arbitrum-one-rpc.publicnode.com",
+        ],
         tokens: ARBITRUM_TOKENS,
         pools: ARBITRUM_POOLS,
     },
@@ -159,7 +216,10 @@ pub static CHAINS: &[ChainSpec] = &[
         id: 10,
         name: "Optimism",
         ws_env: "OBSERVER_WS_OPTIMISM",
-        default_ws: "wss://optimism.drpc.org",
+        default_ws_list: &[
+            "wss://optimism.drpc.org",
+            "wss://optimism-rpc.publicnode.com",
+        ],
         tokens: OPTIMISM_TOKENS,
         pools: OPTIMISM_POOLS,
     },

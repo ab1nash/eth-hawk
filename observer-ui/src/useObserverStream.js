@@ -12,6 +12,8 @@ export function useObserverStream() {
   const [spreadHistory, setSpreadHistory] = useState({})
   // crossSpreadHistory[pairKey] = [{time, bps}] — spread of the same pair across mainnet + chains.
   const [crossSpreadHistory, setCrossSpreadHistory] = useState({})
+  // timesyncHistory[field] = [{time, value}] — rolling time-series for mean/min latency gap.
+  const [timesyncHistory, setTimesyncHistory] = useState([])
   const esRef = useRef(null)
 
   useEffect(() => {
@@ -46,6 +48,14 @@ export function useObserverStream() {
             }
             return next
           })
+
+          const ts = data.timesync
+          if (ts && ts.repeats > 0) {
+            setTimesyncHistory(prev => [
+              ...prev,
+              { time, mean: ts.mean_ms, min: ts.min_ms },
+            ].slice(-HISTORY_LEN))
+          }
 
           const spreadsIn = data.liquidity?.spreads ?? []
           setSpreadHistory(prev => {
@@ -89,5 +99,5 @@ export function useObserverStream() {
     return () => esRef.current?.close()
   }, [])
 
-  return { snapshot, connected, priceHistory, spreadHistory, crossSpreadHistory }
+  return { snapshot, connected, priceHistory, spreadHistory, crossSpreadHistory, timesyncHistory }
 }

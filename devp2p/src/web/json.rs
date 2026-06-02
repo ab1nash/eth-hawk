@@ -4,11 +4,13 @@
 use std::sync::atomic::Ordering;
 
 use crate::eth::observer::{ActivitySnapshot, TIP_LABELS};
-use crate::eth::pool::{CensusSummary, CensusView, PoolSnapshot, PoolView, SpreadView};
+use crate::eth::pool::{CensusSummary, CensusView, DecayView, PoolSnapshot, PoolView, SpreadView};
+use crate::eth::timesync::{TimeSyncSnapshot, GAP_LABELS};
 use crate::web::{DiscoveryStats, Peers};
 
 pub fn write_snapshot(
     mempool: &ActivitySnapshot,
+    timesync: &TimeSyncSnapshot,
     liquidity: &PoolSnapshot,
     peers: &Peers,
     discovery: &DiscoveryStats,
@@ -45,6 +47,40 @@ pub fn write_snapshot(
 
     s.push(',');
 
+    // --- timesync (mempool first-seen latency gauge) ---
+    s.push_str("\"timesync\":{");
+    kv_u64(&mut s, "announcements", timesync.announcements);
+    s.push(',');
+    kv_u64(&mut s, "unique", timesync.unique);
+    s.push(',');
+    kv_u64(&mut s, "repeats", timesync.repeats);
+    s.push(',');
+    kv_u64(&mut s, "stale_repeats", timesync.stale_repeats);
+    s.push(',');
+    kv_f64(&mut s, "mean_ms", timesync.mean_ms);
+    s.push(',');
+    kv_f64(&mut s, "min_ms", timesync.min_ms);
+    s.push(',');
+    kv_f64(&mut s, "max_ms", timesync.max_ms);
+    s.push(',');
+    // gaps: array of [label, count] objects so the frontend can label the histogram bars
+    s.push_str("\"gaps\":[");
+    for (i, count) in timesync.buckets.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str("{\"label\":");
+        str_val(&mut s, GAP_LABELS[i]);
+        s.push_str(",\"count\":");
+        s.push_str(&count.to_string());
+        s.push('}');
+    }
+    s.push_str("],");
+    kv_pairs_u64(&mut s, "lead_by_peer", &timesync.lead_by_peer);
+    s.push('}');
+
+    s.push(',');
+
     // --- liquidity ---
     s.push_str("\"liquidity\":{");
     kv_u64(&mut s, "blocks_followed", liquidity.blocks_followed);
@@ -67,6 +103,8 @@ pub fn write_snapshot(
     }
     s.push_str("],");
     census_obj(&mut s, &liquidity.census);
+    s.push(',');
+    decay_arr(&mut s, &liquidity.decay);
     s.push('}');
 
     s.push(',');
@@ -143,6 +181,8 @@ fn chain_snapshot(s: &mut String, name: &str, snap: &PoolSnapshot) {
     }
     s.push_str("],");
     census_obj(s, &snap.census);
+    s.push(',');
+    decay_arr(s, &snap.decay);
     s.push('}');
 }
 
@@ -157,6 +197,12 @@ fn census_obj(s: &mut String, c: &CensusSummary) {
     kv_usize(s, "v3", c.v3);
     s.push(',');
     kv_u64(s, "events", c.events);
+    s.push(',');
+    kv_usize(s, "resolved", c.resolved);
+    s.push(',');
+    kv_usize(s, "unresolved", c.unresolved);
+    s.push(',');
+    kv_usize(s, "pending", c.pending);
     s.push(',');
     s.push_str("\"top\":[");
     for (i, t) in c.top.iter().enumerate() {
@@ -181,6 +227,62 @@ fn census_view(s: &mut String, t: &CensusView) {
     kv_u64(s, "blocks_active", t.blocks_active);
     s.push(',');
     kv_u64(s, "last_block", t.last_block);
+    s.push(',');
+    str_key(s, "pair");
+    match &t.pair {
+        Some(p) => str_val(s, p),
+        None => s.push_str("null"),
+    }
+    s.push('}');
+}
+
+fn decay_arr(s: &mut String, views: &[DecayView]) {
+    s.push_str("\"decay\":[");
+    for (i, d) in views.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        decay_view(s, d);
+    }
+    s.push(']');
+}
+
+fn decay_view(s: &mut String, d: &DecayView) {
+    s.push('{');
+    kv_str(s, "pair", &d.pair);
+    s.push(',');
+    kv_f64(s, "spread_bps", d.spread_bps);
+    s.push(',');
+    kv_u64(s, "fee_bps", d.fee_bps as u64);
+    s.push(',');
+    str_key(s, "edge_open");
+    s.push_str(if d.edge_open { "true" } else { "false" });
+    s.push(',');
+    kv_f64(s, "edge_open_secs", d.edge_open_secs);
+    s.push(',');
+    kv_usize(s, "recent_edges", d.recent_edges);
+    s.push(',');
+    kv_f64(s, "median_dur_secs", d.median_dur_secs);
+    s.push(',');
+    kv_f64(s, "median_bps", d.median_bps);
+    s.push(',');
+    kv_u64(s, "samples", d.samples);
+    s.push(',');
+    kv_f64(s, "age_secs", d.age_secs);
+    s.push(',');
+    str_key(s, "history_bps");
+    s.push('[');
+    for (i, v) in d.history_bps.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        if v.is_finite() {
+            s.push_str(&format!("{v:.2}"));
+        } else {
+            s.push('0');
+        }
+    }
+    s.push(']');
     s.push('}');
 }
 

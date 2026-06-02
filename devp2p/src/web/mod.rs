@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use crate::eth::chains::Registry;
 use crate::eth::observer::Activity;
 use crate::eth::pool::PoolState;
+use crate::eth::timesync::TimeSync;
 
 pub mod json;
 pub mod server;
@@ -40,6 +41,7 @@ impl Default for DiscoveryStats {
 #[derive(Clone)]
 pub struct WebShared {
     pub activity: Arc<Mutex<Activity>>,
+    pub timesync: Arc<Mutex<TimeSync>>,
     pub pools: Arc<Mutex<PoolState>>,
     pub peers: Peers,
     pub discovery: Arc<DiscoveryStats>,

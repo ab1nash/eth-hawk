@@ -1,3 +1,11 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+/* Cursor's embedded browser sizes the webview to the document height, which
+   suppresses the implicit body scrollbar. Pinning <html> to the viewport with
+   overflow-y: auto restores normal scrolling and is a no-op in Firefox/Chrome. */
+html {
+  height: 100vh;
+  overflow-y: auto;
+}
