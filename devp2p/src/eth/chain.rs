@@ -169,8 +169,8 @@ async fn follow(
                 receipt::PoolUpdate::Sync { pool, reserve0, reserve1 } => {
                     state.update_v2(pool, reserve0, reserve1, number)
                 }
-                receipt::PoolUpdate::V3Swap { pool, sqrt_price_x96 } => {
-                    state.update_v3(pool, sqrt_price_x96, number)
+                receipt::PoolUpdate::V3Swap { pool, sqrt_price_x96, liquidity, tick } => {
+                    state.update_v3(pool, sqrt_price_x96, liquidity, tick, number)
                 }
             };
             if hit {

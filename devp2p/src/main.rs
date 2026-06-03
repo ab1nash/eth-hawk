@@ -21,7 +21,8 @@ use devp2p::eth::observer::Activity;
 use devp2p::eth::pool::PoolState;
 use devp2p::eth::timesync::TimeSync;
 use devp2p::eth::protocol::{mainnet_fork_hash, status_payload, STATUS};
-use devp2p::eth::{chain, chains, ingest, ledger, resolver, session};
+use devp2p::dotenv;
+use devp2p::eth::{chain, chains, ingest, ledger, reserves, resolver, session};
 use devp2p::peer_cache::{self, CachedPeer};
 use devp2p::rlp;
 use devp2p::rlpx::handshake::Handshake;
@@ -68,6 +69,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    // Load .env / .env.local before reading any OBSERVER_* knob below. Shell vars keep priority.
+    dotenv::load();
+
     let secp = Secp256k1::new();
     let static_sec = SecretKey::new(&mut rand::thread_rng());
     let static_pub = PublicKey::from_secret_key(&secp, &static_sec);
@@ -142,6 +146,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         println!("price ledger: writing to {ledger_dir}/<chain>.csv  (OBSERVER_LEDGER=0 to disable)");
     }
 
+    // Reserves ledger: opt-IN (much higher volume than the price ledger; logs every census event).
+    // Enable with OBSERVER_RESERVES_LEDGER=1; directory via OBSERVER_RESERVES_DIR (default "reserves/").
+    let reserves_enabled = matches!(std::env::var("OBSERVER_RESERVES_LEDGER").as_deref(), Ok("1") | Ok("on") | Ok("true"));
+    let reserves_dir: String = std::env::var("OBSERVER_RESERVES_DIR").unwrap_or_else(|_| "reserves".into());
+    if reserves_enabled {
+        println!("reserves ledger: writing to {reserves_dir}/<chain>.csv  (every Sync / V3 Swap)");
+    }
+
     let chains = chains::init();
     for chain_pools in chains.iter() {
         let spec = chain_pools.spec;
@@ -159,6 +171,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             s.set_chain_name(spec.name);
             if ledger_enabled {
                 s.install_ledger(ledger::spawn(spec.name, &ledger_dir));
+            }
+            if reserves_enabled {
+                s.install_reserves_ledger(reserves::spawn(spec.name, &reserves_dir));
             }
         }
 
@@ -183,6 +198,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         s.set_chain_name("Ethereum");
         if ledger_enabled {
             s.install_ledger(ledger::spawn("Ethereum", &ledger_dir));
+        }
+        if reserves_enabled {
+            s.install_reserves_ledger(reserves::spawn("Ethereum", &reserves_dir));
         }
     }
     if resolve_enabled {

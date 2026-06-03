@@ -23,10 +23,12 @@ pub const V3_SWAP_TOPIC: [u8; 32] =
     hex32("c42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67");
 
 /// A pool state change carrying a post-trade price. V2 reports reserves; V3 reports the
-/// sqrt-price (as `sqrtPriceX96`, a uint160 kept as `f64` — ~15 sig figs is ample for a price).
+/// sqrt-price (as `sqrtPriceX96`, a uint160 kept as `f64` — ~15 sig figs is ample for a price)
+/// along with the active liquidity and tick — together they are the inputs to the V3 quote
+/// function (size-aware pricing) used by downstream cycle/arb replay.
 pub enum PoolUpdate {
     Sync { pool: [u8; 20], reserve0: u128, reserve1: u128 },
-    V3Swap { pool: [u8; 20], sqrt_price_x96: f64 },
+    V3Swap { pool: [u8; 20], sqrt_price_x96: f64, liquidity: u128, tick: i32 },
 }
 
 /// Parse a Receipts payload and collect every pool update across all returned blocks.
@@ -77,7 +79,12 @@ pub(crate) fn decode_event(pool: [u8; 20], topic0: &[u8], data: &[u8]) -> Option
         if data.len() < 160 {
             return None;
         }
-        return Some(PoolUpdate::V3Swap { pool, sqrt_price_x96: word_to_f64(&data[64..96]) });
+        return Some(PoolUpdate::V3Swap {
+            pool,
+            sqrt_price_x96: word_to_f64(&data[64..96]),
+            liquidity: word_to_u128(&data[96..128]),
+            tick: word_to_i32(&data[128..160]),
+        });
     }
     None
 }
@@ -92,6 +99,14 @@ fn word_to_u128(word: &[u8]) -> u128 {
 /// folding into an `f64` keeps ~15-16 significant figures — far more than a price needs.
 fn word_to_f64(word: &[u8]) -> f64 {
     word.iter().fold(0f64, |acc, &b| acc * 256.0 + b as f64)
+}
+
+/// A 32-byte big-endian EVM word as `i32` (two's-complement). Used for V3 `tick`, declared as
+/// `int24` — sign-extended to 32 bytes by Solidity, so we read the low 4 bytes as a signed int.
+fn word_to_i32(word: &[u8]) -> i32 {
+    let mut b = [0u8; 4];
+    b.copy_from_slice(&word[28..32]);
+    i32::from_be_bytes(b)
 }
 
 const fn hex32(s: &str) -> [u8; 32] {
@@ -179,9 +194,50 @@ mod tests {
         let events = parse_pool_updates(&wrap(log));
         assert_eq!(events.len(), 1);
         match &events[0] {
-            PoolUpdate::V3Swap { pool, sqrt_price_x96 } => {
+            PoolUpdate::V3Swap { pool, sqrt_price_x96, liquidity, tick } => {
                 assert_eq!(*pool, [0x33u8; 20]);
                 assert!((sqrt_price_x96 - two_pow_96).abs() / two_pow_96 < 1e-12);
+                assert_eq!(*liquidity, 123);
+                assert_eq!(*tick, 0);
+            }
+            _ => panic!("expected V3Swap"),
+        }
+    }
+
+    fn word_signed(value: i32) -> Vec<u8> {
+        // Solidity sign-extends int24 to the full 32-byte slot.
+        let mut w = [0u8; 32];
+        let extend = if value < 0 { 0xff } else { 0x00 };
+        for byte in w.iter_mut().take(28) {
+            *byte = extend;
+        }
+        w[28..32].copy_from_slice(&value.to_be_bytes());
+        w.to_vec()
+    }
+
+    #[test]
+    fn extracts_v3_negative_tick() {
+        let two_pow_96 = 2f64.powi(96);
+        let mut sqrt_word = [0u8; 32];
+        sqrt_word[32 - 13] = 0x01; // sqrtPriceX96 = 2^96
+        let mut data = word(0);
+        data.extend(word(0));
+        data.extend_from_slice(&sqrt_word);
+        data.extend(word(1_000_000));
+        data.extend(word_signed(-887272)); // min Uniswap V3 tick
+        let log = rlp::encode_list(&[
+            rlp::encode_bytes(&[0x44u8; 20]),
+            rlp::encode_list(&[rlp::encode_bytes(&V3_SWAP_TOPIC)]),
+            rlp::encode_bytes(&data),
+        ]);
+
+        let events = parse_pool_updates(&wrap(log));
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            PoolUpdate::V3Swap { sqrt_price_x96, liquidity, tick, .. } => {
+                assert!((sqrt_price_x96 - two_pow_96).abs() / two_pow_96 < 1e-12);
+                assert_eq!(*liquidity, 1_000_000);
+                assert_eq!(*tick, -887272);
             }
             _ => panic!("expected V3Swap"),
         }

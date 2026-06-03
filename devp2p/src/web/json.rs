@@ -288,11 +288,17 @@ fn decay_view(s: &mut String, d: &DecayView) {
 
 fn pool_view(s: &mut String, p: &PoolView) {
     s.push('{');
+    kv_str(s, "address", &p.address);
+    s.push(',');
     kv_str(s, "label", &p.label);
     s.push(',');
     kv_str(s, "base", &p.base);
     s.push(',');
     kv_str(s, "quote", &p.quote);
+    s.push(',');
+    kv_str(s, "base_addr", &p.base_addr);
+    s.push(',');
+    kv_str(s, "quote_addr", &p.quote_addr);
     s.push(',');
     kv_f64(s, "price", p.price);
     s.push(',');
@@ -303,6 +309,10 @@ fn pool_view(s: &mut String, p: &PoolView) {
     kv_u64(s, "updates", p.updates);
     s.push(',');
     kv_u64(s, "last_block", p.last_block);
+    s.push(',');
+    kv_f64(s, "reserve_base", p.reserve_base);
+    s.push(',');
+    kv_f64(s, "reserve_quote", p.reserve_quote);
     s.push('}');
 }
 

@@ -187,6 +187,17 @@ Gated; each only proceeds when the prior is measured. Hot paths stay isolated.
   churn out. Adding mainnet as a WS chain (same `ChainSpec` path as Base/Arbitrum)
   would give a deterministic block clock + pool updates and keep the devp2p crate
   for what it's still good at (mempool gossip).
+- 🔲 **V3 full liquidity-distribution fetcher** (depth accuracy): the dashboard
+  Depth column and the reserves ledger today expose V3 *virtual reserves at the
+  active tick* (`L·2⁹⁶/√P`, `L·√P/2⁹⁶`) — correct for small/medium trades that
+  don't cross a tick boundary, but blind to liquidity in adjacent ranges. For
+  accurate slippage on larger trades and proper cycle-replay across thin V3 pools
+  we need the **tick-bitmap profile**: per pool, `tickBitmap(wordPos)` over a
+  window around the current tick, plus `ticks(t).liquidityNet/Gross` for every
+  initialized tick in range. Multicall3 batching (~5–20 calls/pool) and a cache
+  invalidated by `Mint`/`Burn` events keeps it cheap. Defer until trade-size
+  modelling demands it; until then the active-tick number is the honest depth
+  available to small actors and the UI tooltip flags the caveat.
 
 ---
 

@@ -12,6 +12,7 @@ pub mod observer;
 pub mod pool;
 pub mod protocol;
 pub mod receipt;
+pub mod reserves;
 pub mod resolver;
 pub mod session;
 pub mod timesync;

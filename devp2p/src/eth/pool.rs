@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 
 use crate::eth::labels;
 use crate::eth::ledger::{self, LedgerEvent};
+use crate::eth::reserves::ReservesEvent;
 
 /// Resolves the per-pool and per-token metadata a `PoolState` needs to price an event. Mainnet
 /// uses the static `labels` tables (`MainnetCatalog`); each additional chain supplies its own
@@ -34,14 +35,30 @@ impl Catalog for MainnetCatalog {
 }
 
 pub struct PoolView {
+    /// On-chain pool contract address as a lowercase 0x-hex string. Joined against the reserves
+    /// and price ledger CSVs during off-line replay (e.g. `analysis/arb_replay.py`) so the
+    /// catalog-rich snapshot can be merged with raw per-event timeseries.
+    pub address: String,
     pub label: String,
     pub base: String,
     pub quote: String,
+    /// Token contract addresses, hex-encoded. Surfaced so downstream consumers can group venues
+    /// by the *real* token identity instead of the (often-colliding) symbol pair. Multiple
+    /// unrelated ERC-20s can share a symbol like "ASTEROID" or "DOGEUS"; symbol-pair grouping
+    /// then produces 3000-bps "spreads" that are pure phantom. Address grouping is the fix.
+    pub base_addr: String,
+    pub quote_addr: String,
     pub price: f64,
     pub delta: f64,
     pub fee_bps: u16,
     pub updates: u64,
     pub last_block: u64,
+    /// Pool depth in *human* units, oriented same as `base`/`quote`. For V2 these are the raw
+    /// `Sync` reserves divided by decimals; for V3 they are the virtual reserves at the current
+    /// tick (`L·2⁹⁶/sqrtP` and `L·sqrtP/2⁹⁶`) — i.e. the depth tradeable inside the active range,
+    /// not the pool-wide TVL. `reserve_quote` is the most useful single-number depth signal.
+    pub reserve_base: f64,
+    pub reserve_quote: f64,
 }
 
 pub struct SpreadView {
@@ -212,6 +229,9 @@ struct PoolLens {
     fee_bps: u16,
     last_block: u64,
     updates: u64,
+    /// Pool depth in human units, oriented same as `base`/`quote`. See `PoolView` for semantics.
+    reserve_base: f64,
+    reserve_quote: f64,
 }
 
 /// A pool resolved at runtime (Phase-2 resolver). Sits in `resolved_pools` and is consulted
@@ -251,6 +271,9 @@ pub struct PoolState {
     chain_name: &'static str,
     /// Optional channel to the ledger writer task. Installed via `install_ledger`.
     ledger_tx: Option<mpsc::UnboundedSender<LedgerEvent>>,
+    /// Optional channel to the raw-reserves writer. Unlike `ledger_tx`, this fires for *every*
+    /// decoded Sync/V3-Swap — resolved or not — because cycle replay needs the full census.
+    reserves_tx: Option<mpsc::UnboundedSender<ReservesEvent>>,
     /// Per-pair decay state. Keyed by `"WETH/USDC"` (quote/base, same orientation as PoolLens).
     /// Updated each time `snapshot()` is called (once per second from the web server).
     decay_trackers: HashMap<([u8; 20], [u8; 20]), DecayTracker>,
@@ -278,6 +301,7 @@ impl PoolState {
             resolve_sent: HashSet::new(),
             chain_name: "unknown",
             ledger_tx: None,
+            reserves_tx: None,
             decay_trackers: HashMap::new(),
         }
     }
@@ -290,6 +314,13 @@ impl PoolState {
     /// Wire this state to a ledger writer task. Every resolved price update will be sent there.
     pub fn install_ledger(&mut self, tx: mpsc::UnboundedSender<LedgerEvent>) {
         self.ledger_tx = Some(tx);
+    }
+
+    /// Wire this state to a raw-reserves writer task. Every decoded Sync/V3-Swap will be sent
+    /// there, including pools the catalog/resolver hasn't (yet) priced. The downstream consumer
+    /// (cycle replay) needs reserves for the full census, not just the curated subset.
+    pub fn install_reserves_ledger(&mut self, tx: mpsc::UnboundedSender<ReservesEvent>) {
+        self.reserves_tx = Some(tx);
     }
 
     /// Wire this state up to a resolver task. Once installed, any pool that crosses
@@ -401,6 +432,16 @@ impl PoolState {
         let raw = if reserve0 != 0 { reserve1 as f64 / reserve0 as f64 } else { 0.0 };
         self.observe(pool, PoolKind::V2, raw, block);
 
+        if let Some(tx) = &self.reserves_tx {
+            let _ = tx.send(ReservesEvent::V2 {
+                ts_ms: ledger::now_ms(),
+                block,
+                pool,
+                reserve0,
+                reserve1,
+            });
+        }
+
         let Some((label, token0, token1, fee_bps)) = self.lookup_pool(&pool) else { return false };
         let Some((sym0, dec0)) = self.token_meta(&token0) else { return false };
         let Some((sym1, dec1)) = self.token_meta(&token1) else { return false };
@@ -410,16 +451,36 @@ impl PoolState {
         if r0 == 0.0 || r1 == 0.0 {
             return false;
         }
-        self.apply(pool, label, token0, token1, sym0, sym1, fee_bps, r1 / r0, block)
+        self.apply(pool, label, token0, token1, sym0, sym1, fee_bps, r1 / r0, r0, r1, block)
     }
 
     /// Apply a Uniswap-V3 `Swap`: `sqrtPriceX96` -> spot price. The raw price (token1 per token0
     /// in smallest units) is `(sqrtPriceX96 / 2^96)^2`; scaling by `10^(dec0 - dec1)` converts it
-    /// to a human, decimal-correct price comparable to the V2 spot above.
-    pub fn update_v3(&mut self, pool: [u8; 20], sqrt_price_x96: f64, block: u64) -> bool {
+    /// to a human, decimal-correct price comparable to the V2 spot above. `liquidity` and `tick`
+    /// are the swap-quote inputs — kept here so the reserves ledger can record them; the spot
+    /// price itself is independent of both.
+    pub fn update_v3(
+        &mut self,
+        pool: [u8; 20],
+        sqrt_price_x96: f64,
+        liquidity: u128,
+        tick: i32,
+        block: u64,
+    ) -> bool {
         let ratio = sqrt_price_x96 / 2f64.powi(96);
         let price_raw = ratio * ratio;
         self.observe(pool, PoolKind::V3, price_raw, block);
+
+        if let Some(tx) = &self.reserves_tx {
+            let _ = tx.send(ReservesEvent::V3 {
+                ts_ms: ledger::now_ms(),
+                block,
+                pool,
+                sqrt_price_x96,
+                liquidity,
+                tick,
+            });
+        }
 
         let Some((label, token0, token1, fee_bps)) = self.lookup_pool(&pool) else { return false };
         let Some((sym0, dec0)) = self.token_meta(&token0) else { return false };
@@ -429,13 +490,35 @@ impl PoolState {
         if !p.is_finite() || p <= 0.0 {
             return false;
         }
-        self.apply(pool, label, token0, token1, sym0, sym1, fee_bps, p, block)
+
+        // Virtual reserves at the current tick (Uniswap V3 invariants):
+        //   x_virt = L / sqrtP    y_virt = L * sqrtP    (sqrtP in token1/token0 in smallest units)
+        // We carry sqrtP as `sqrt_price_x96` (X96 fixed-point), so:
+        //   x_virt_raw = L * 2^96 / sqrtPriceX96
+        //   y_virt_raw = L * sqrtPriceX96 / 2^96
+        // Then divide by 10^decimals to get human units. This represents the depth tradeable
+        // inside the active tick range, not pool-wide TVL — good enough for sizing small/medium
+        // trades; large trades that cross ticks need the full liquidity profile.
+        let l = liquidity as f64;
+        let two_96 = 2f64.powi(96);
+        let (r0, r1) = if sqrt_price_x96 > 0.0 {
+            let x_raw = l * two_96 / sqrt_price_x96;
+            let y_raw = l * sqrt_price_x96 / two_96;
+            (x_raw / 10f64.powi(dec0 as i32), y_raw / 10f64.powi(dec1 as i32))
+        } else {
+            (0.0, 0.0)
+        };
+
+        self.apply(pool, label, token0, token1, sym0, sym1, fee_bps, p, r0, r1, block)
     }
 
     /// Common path: given a price as token1-per-token0, orient it so the quote is the
     /// higher-ranked asset (stablecoin first, then WETH) and record the per-pool delta.
     /// Address args travel alongside the symbols so they stay in sync after reorientation —
-    /// `base_addr`/`quote_addr` are what later spread/decay grouping keys off.
+    /// `base_addr`/`quote_addr` are what later spread/decay grouping keys off. `r0`/`r1` are
+    /// the normalized (human-unit) reserves for token0/token1 (virtual reserves for V3); they
+    /// are swapped here in lockstep with the price so the final `reserve_base`/`reserve_quote`
+    /// always match the displayed `base`/`quote`.
     #[allow(clippy::too_many_arguments)]
     fn apply(
         &mut self,
@@ -447,13 +530,16 @@ impl PoolState {
         sym1: String,
         fee_bps: u16,
         price_t1_per_t0: f64,
+        r0: f64,
+        r1: f64,
         block: u64,
     ) -> bool {
-        let (base, quote, base_addr, quote_addr, price) = if quote_rank(&sym1) >= quote_rank(&sym0) {
-            (sym0, sym1, tok0_addr, tok1_addr, price_t1_per_t0)
-        } else {
-            (sym1, sym0, tok1_addr, tok0_addr, 1.0 / price_t1_per_t0)
-        };
+        let (base, quote, base_addr, quote_addr, price, reserve_base, reserve_quote) =
+            if quote_rank(&sym1) >= quote_rank(&sym0) {
+                (sym0, sym1, tok0_addr, tok1_addr, price_t1_per_t0, r0, r1)
+            } else {
+                (sym1, sym0, tok1_addr, tok0_addr, 1.0 / price_t1_per_t0, r1, r0)
+            };
 
         let lens = self.pools.entry(pool).or_insert(PoolLens {
             label,
@@ -466,11 +552,15 @@ impl PoolState {
             fee_bps,
             last_block: block,
             updates: 0,
+            reserve_base,
+            reserve_quote,
         });
         lens.prev_price = Some(lens.price);
         lens.price = price;
         lens.last_block = block;
         lens.updates += 1;
+        lens.reserve_base = reserve_base;
+        lens.reserve_quote = reserve_quote;
 
         if let Some(tx) = &self.ledger_tx {
             let _ = tx.send(LedgerEvent {
@@ -639,16 +729,21 @@ impl PoolState {
 
         let mut pools: Vec<PoolView> = self
             .pools
-            .values()
-            .map(|l| PoolView {
+            .iter()
+            .map(|(addr, l)| PoolView {
+                address: addr_hex(addr),
                 label: l.label.clone(),
                 base: l.base.clone(),
                 quote: l.quote.clone(),
+                base_addr: addr_hex(&l.base_addr),
+                quote_addr: addr_hex(&l.quote_addr),
                 price: l.price,
                 delta: l.prev_price.map_or(0.0, |prev| l.price - prev),
                 fee_bps: l.fee_bps,
                 updates: l.updates,
                 last_block: l.last_block,
+                reserve_base: l.reserve_base,
+                reserve_quote: l.reserve_quote,
             })
             .collect();
         pools.sort_by(|a, b| a.label.cmp(&b.label));

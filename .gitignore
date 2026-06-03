@@ -18,6 +18,7 @@ venv/
 # Secrets / local env
 .env
 .env.*
+!.env.example
 
 # Observer runtime (devp2p peer cache, cwd-relative)
 peers_cache.txt
@@ -35,6 +36,7 @@ devp2p/target
 devp2p/target/*
 devp2p/cache
 devp2p/ledger
+devp2p/reserves
 
 pmt/target/*
 pmt/target/

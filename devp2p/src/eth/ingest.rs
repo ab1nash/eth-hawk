@@ -313,7 +313,9 @@ fn apply_log(log: &Value, spec: &'static ChainSpec, state: &Arc<Mutex<PoolState>
         let mut st = state.lock().unwrap();
         match update {
             PoolUpdate::Sync { pool, reserve0, reserve1 } => st.update_v2(pool, reserve0, reserve1, block),
-            PoolUpdate::V3Swap { pool, sqrt_price_x96 } => st.update_v3(pool, sqrt_price_x96, block),
+            PoolUpdate::V3Swap { pool, sqrt_price_x96, liquidity, tick } => {
+                st.update_v3(pool, sqrt_price_x96, liquidity, tick, block)
+            }
         }
     };
     if hit {

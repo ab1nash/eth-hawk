@@ -162,37 +162,95 @@ function LiquidityPanel({ snapshot, priceHistory, spreadHistory }) {
   const pools = liq.pools ?? []
   const spreads = liq.spreads ?? []
 
+  // Default to depth-desc: the new column is the headline signal — sizing a trade lives or dies
+  // on pool depth, so showing the deepest pools first is the most useful out-of-box ordering.
+  const [sort, setSort] = useState({ key: 'reserve_quote', dir: 'desc' })
+  const [query, setQuery] = useState('')
+  const [minDepth, setMinDepth] = useState(0) // quote-unit floor; 0 = show all
+
+  const filtered = pools.filter((p) => {
+    if (minDepth > 0 && !(p.reserve_quote >= minDepth)) return false
+    if (query) {
+      const hay = `${p.label} ${p.base} ${p.quote}`.toLowerCase()
+      if (!hay.includes(query.toLowerCase())) return false
+    }
+    return true
+  })
+  // Tie-break by depth desc (most actionable secondary) so columns like `updates` — where many
+  // pools share the same count — don't collapse into an effectively random alphabetical order.
+  const sorted = [...filtered].sort((a, b) => {
+    const primary = compareBy(sort.key, sort.dir)(a, b)
+    if (primary !== 0) return primary
+    if (sort.key !== 'reserve_quote') {
+      const byDepth = (b.reserve_quote ?? 0) - (a.reserve_quote ?? 0)
+      if (byDepth !== 0) return byDepth
+    }
+    return (a.label ?? '').localeCompare(b.label ?? '')
+  })
+
   return (
     <Card className="bg-white border-gray-200 space-y-4">
       <Title className="text-gray-900">Liquidity & Spreads</Title>
 
       {/* Pool prices table */}
       {pools.length > 0 ? (
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs text-gray-700">
-            <thead>
-              <tr className="text-gray-500 border-b border-green-100">
-                <Th tip="A smart contract holding two token reserves. Its exchange rate is set purely by the ratio of those reserves — no order book, no market maker." href="https://uniswap.org/whitepaper.pdf">Pool</Th>
-                <Th right tip="Instantaneous marginal rate from on-chain reserve state. V2: reserve₁÷reserve₀. V3: sqrtPriceX96² scaled by 2⁻¹⁹². Not a VWAP — reflects the last confirmed block." href="https://uniswap.org/whitepaper-v3.pdf">Price</Th>
-                <Th right tip="Price change since this pool's previous on-chain event. Each event is a confirmed state transition in a mined block — positive means the quote token strengthened.">Δ</Th>
-                <Th right tip="Decoded on-chain events (Sync for V2, Swap for V3) since we started following the chain. One swap = one event; proportional to trading volume.">Updates</Th>
-              </tr>
-            </thead>
-            <tbody>
-              {pools.map((p) => (
-                <tr key={p.label} className="border-b border-green-100">
-                  <td className="py-1 font-mono text-gray-700">{p.label}</td>
-                  <td className="py-1 text-right font-mono">
-                    {p.price.toFixed(4)} {p.quote}/{p.base}
-                  </td>
-                  <td className={`py-1 text-right font-mono ${p.delta >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                    {p.delta >= 0 ? '+' : ''}{p.delta.toFixed(4)}
-                  </td>
-                  <td className="py-1 text-right text-gray-500">{p.updates}</td>
+        <div className="space-y-2">
+          <Flex className="items-center gap-3 flex-wrap text-xs">
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="filter pair / token…"
+              className="px-2 py-1 border border-green-100 rounded bg-white text-gray-700 placeholder-gray-400 w-40"
+            />
+            <label className="flex items-center gap-1 text-gray-500">
+              <span>Min depth</span>
+              <input
+                type="number"
+                min="0"
+                step="any"
+                value={minDepth || ''}
+                onChange={(e) => setMinDepth(parseFloat(e.target.value) || 0)}
+                placeholder="0"
+                className="px-2 py-1 border border-green-100 rounded bg-white text-gray-700 placeholder-gray-400 w-20"
+              />
+              <span className="text-gray-400">quote units</span>
+            </label>
+            <span className="ml-auto text-gray-500">{sorted.length} / {pools.length} pools</span>
+          </Flex>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-gray-700">
+              <thead>
+                <tr className="text-gray-500 border-b border-green-100">
+                  <SortableTh sort={sort} setSort={setSort} sortKey="label" tip="A smart contract holding two token reserves. Its exchange rate is set purely by the ratio of those reserves — no order book, no market maker.">Pool</SortableTh>
+                  <SortableTh sort={sort} setSort={setSort} sortKey="price" right tip="Instantaneous marginal rate from on-chain reserve state. V2: reserve₁÷reserve₀. V3: sqrtPriceX96² scaled by 2⁻¹⁹². Not a VWAP — reflects the last confirmed block.">Price</SortableTh>
+                  <SortableTh sort={sort} setSort={setSort} sortKey="delta" right tip="Price change since this pool's previous on-chain event. Each event is a confirmed state transition in a mined block — positive means the quote token strengthened.">Δ</SortableTh>
+                  <SortableTh sort={sort} setSort={setSort} sortKey="reserve_quote" right tip="Pool depth in quote / base units. V2: raw Sync reserves (decimal-adjusted). V3: virtual reserves at the current tick (L·2⁹⁶/√P and L·√P/2⁹⁶) — represents depth tradeable inside the active range, not pool-wide TVL. Sort key is quote-side depth.">Depth (Q / B)</SortableTh>
+                  <SortableTh sort={sort} setSort={setSort} sortKey="updates" right tip="Decoded on-chain events (Sync for V2, Swap for V3) since we started following the chain. One swap = one event; proportional to trading volume.">Updates</SortableTh>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {sorted.map((p) => (
+                  <tr key={p.label} className="border-b border-green-100">
+                    <td className="py-1 font-mono text-gray-700">{p.label}</td>
+                    <td className="py-1 text-right font-mono">
+                      {p.price.toFixed(4)} {p.quote}/{p.base}
+                    </td>
+                    <td className={`py-1 text-right font-mono ${p.delta >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                      {p.delta >= 0 ? '+' : ''}{p.delta.toFixed(4)}
+                    </td>
+                    <td className="py-1 text-right font-mono text-gray-600" title={`${(p.reserve_quote ?? 0).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${p.quote} / ${(p.reserve_base ?? 0).toLocaleString(undefined, { maximumFractionDigits: 4 })} ${p.base}`}>
+                      {fmtDepth(p.reserve_quote)} {p.quote} <span className="text-gray-400">/</span> {fmtDepth(p.reserve_base)} {p.base}
+                    </td>
+                    <td className="py-1 text-right text-gray-500">{p.updates}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {sorted.length === 0 && (
+            <Text className="text-gray-500 text-xs italic">No pools match the current filters.</Text>
+          )}
         </div>
       ) : <Empty label="Waiting for chain-follower to sync…" />}
 
@@ -1078,6 +1136,18 @@ function fmtDur(secs) {
   return `${secs.toFixed(1)}s`
 }
 
+// Compact human depth: 245.3k, 12.1M, 870, 0.0034. The unit follows in the caller's column so
+// we don't suffix it here. Returns '—' for non-positive / non-finite inputs (e.g. V3 pools that
+// haven't yet emitted a Swap so virtual reserves are zero).
+function fmtDepth(amount) {
+  if (!Number.isFinite(amount) || amount <= 0) return '—'
+  if (amount >= 1e9)   return `${(amount / 1e9).toFixed(1)}B`
+  if (amount >= 1e6)   return `${(amount / 1e6).toFixed(1)}M`
+  if (amount >= 1e3)   return `${(amount / 1e3).toFixed(1)}k`
+  if (amount >= 1)     return amount.toFixed(2)
+  return amount.toPrecision(2)
+}
+
 function Stat({ label, value, hint }) {
   return (
     <div>
@@ -1294,43 +1364,77 @@ function PriceMatrixPanel({ pairs, heads }) {
       ) : (
         <div className="space-y-4">
           {pairs.map((p) => (
-            <div key={p.key}>
-              <Flex className="mb-1">
-                <Text className="text-gray-700 text-xs font-medium">{p.key}</Text>
-                {p.chains > 1 && (
-                  <span className="text-amber-400 text-xs font-mono">{p.bps.toFixed(2)} bps · {p.chains} chains</span>
-                )}
-              </Flex>
-              <table className="w-full text-xs text-gray-700">
-                <tbody>
-                  {p.vs
-                    .slice()
-                    .sort((a, b) => a.chain.localeCompare(b.chain) || a.label.localeCompare(b.label))
-                    .map((v) => {
-                      const lag = Math.max(0, (heads?.[v.chain] ?? v.last_block) - (v.last_block ?? 0))
-                      return (
-                        <tr key={`${v.chain}-${v.label}`} className="border-b border-green-100">
-                          <td className="py-1 w-20">
-                            <Badge color={v.chain === 'Ethereum' ? 'violet' : 'cyan'} size="xs">{v.chain}</Badge>
-                          </td>
-                          <td className="py-1 w-4"><FreshnessDot lag={lag} /></td>
-                          <td className="py-1 font-mono text-gray-700">{v.label}</td>
-                          <td className="py-1 text-right font-mono">{v.price.toFixed(4)}</td>
-                          <td className={`py-1 text-right font-mono ${v.delta >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                            {v.delta >= 0 ? '+' : ''}{v.delta.toFixed(4)}
-                          </td>
-                          <td className="py-1 text-right text-gray-500">{v.fee_bps}bps</td>
-                          <td className="py-1 text-right text-gray-600">{v.updates}</td>
-                        </tr>
-                      )
-                    })}
-                </tbody>
-              </table>
-            </div>
+            <PairVenuesTable key={p.key} pair={p} heads={heads} />
           ))}
         </div>
       )}
     </Card>
+  )
+}
+
+// One pair's venue list. Owns its own sort state so each group sorts independently —
+// the panel-level shared sort was confusing (clicking one table moved the others).
+function PairVenuesTable({ pair, heads }) {
+  const [sort, setSort] = useState({ key: 'reserve_quote', dir: 'desc' })
+  // Strong tie-break chain: depth desc (the most actionable secondary signal), then
+  // chain+label asc for final stability. Without this, low-cardinality columns like
+  // `fee_bps` (lots of 5- or 30-bps rows) tie on the primary key and the visible order
+  // collapses to plain alphabetical — looks like the sort isn't working at all.
+  const rows = pair.vs.slice().sort((a, b) => {
+    const primary = compareBy(sort.key, sort.dir)(a, b)
+    if (primary !== 0) return primary
+    if (sort.key !== 'reserve_quote') {
+      const byDepth = (b.reserve_quote ?? 0) - (a.reserve_quote ?? 0)
+      if (byDepth !== 0) return byDepth
+    }
+    return a.chain.localeCompare(b.chain) || a.label.localeCompare(b.label)
+  })
+  return (
+    <div>
+      <Flex className="mb-1">
+        <Text className="text-gray-700 text-xs font-medium">{pair.key}</Text>
+        {pair.chains > 1 && (
+          <span className="text-amber-400 text-xs font-mono">{pair.bps.toFixed(2)} bps · {pair.chains} chains</span>
+        )}
+      </Flex>
+      <table className="w-full text-xs text-gray-700">
+        <thead>
+          <tr className="text-gray-500 border-b border-green-100">
+            <SortableTh sort={sort} setSort={setSort} sortKey="chain"         tip="Blockchain the venue lives on.">Chain</SortableTh>
+            <th className="pb-1 w-4" title="Freshness: how many blocks behind the chain head this venue's last update is." />
+            <SortableTh sort={sort} setSort={setSort} sortKey="label"         tip="Pool address / label as resolved by the catalog or runtime resolver.">Pool</SortableTh>
+            <SortableTh sort={sort} setSort={setSort} sortKey="price"   right tip="Marginal rate from the venue's last on-chain event, oriented quote/base.">Price</SortableTh>
+            <SortableTh sort={sort} setSort={setSort} sortKey="delta"   right tip="Price change since this venue's previous event.">Δ</SortableTh>
+            <SortableTh sort={sort} setSort={setSort} sortKey="reserve_quote" right tip="Pool depth, quote-side. V2: Sync reserves (decimal-adjusted). V3: virtual reserves at the current tick — depth inside the active range, not pool-wide TVL.">Depth</SortableTh>
+            <SortableTh sort={sort} setSort={setSort} sortKey="fee_bps" right tip="Per-swap fee in basis points (round-trip ≈ 2× this for pairwise arb).">Fee</SortableTh>
+            <SortableTh sort={sort} setSort={setSort} sortKey="updates" right tip="Decoded Sync/Swap events on this venue since the observer started.">Upd</SortableTh>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((v) => {
+            const lag = Math.max(0, (heads?.[v.chain] ?? v.last_block) - (v.last_block ?? 0))
+            return (
+              <tr key={`${v.chain}-${v.label}`} className="border-b border-green-100">
+                <td className="py-1 w-20">
+                  <Badge color={v.chain === 'Ethereum' ? 'violet' : 'cyan'} size="xs">{v.chain}</Badge>
+                </td>
+                <td className="py-1 w-4"><FreshnessDot lag={lag} /></td>
+                <td className="py-1 font-mono text-gray-700">{v.label}</td>
+                <td className="py-1 text-right font-mono">{v.price.toFixed(4)}</td>
+                <td className={`py-1 text-right font-mono ${v.delta >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                  {v.delta >= 0 ? '+' : ''}{v.delta.toFixed(4)}
+                </td>
+                <td className="py-1 text-right font-mono text-gray-600" title={`${(v.reserve_quote ?? 0).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${v.quote} / ${(v.reserve_base ?? 0).toLocaleString(undefined, { maximumFractionDigits: 4 })} ${v.base}`}>
+                  {fmtDepth(v.reserve_quote)} {v.quote}
+                </td>
+                <td className="py-1 text-right text-gray-500">{v.fee_bps}bps</td>
+                <td className="py-1 text-right text-gray-600">{v.updates}</td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
   )
 }
 
