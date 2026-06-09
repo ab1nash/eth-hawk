@@ -1,11 +1,15 @@
 //! Hand-rolled JSON writer for the observer snapshot. No external dependencies — the snapshot
 //! structs map straightforwardly to JSON objects/arrays; no generic reflection is needed.
+//! New graph/cycle types use `serde_json` since they are more complex.
 
 use std::sync::atomic::Ordering;
 
+use crate::eth::graph::Cycle;
 use crate::eth::observer::{ActivitySnapshot, TIP_LABELS};
+use crate::eth::spreads::Spread;
 use crate::eth::pool::{CensusSummary, CensusView, DecayView, PoolSnapshot, PoolView, SpreadView};
 use crate::eth::timesync::{TimeSyncSnapshot, GAP_LABELS};
+use crate::eth::window::TokenGraph;
 use crate::web::{DiscoveryStats, Peers};
 
 pub fn write_snapshot(
@@ -406,5 +410,201 @@ fn client_family(client: &str) -> &'static str {
         "Reth"
     } else {
         "other"
+    }
+}
+
+// ── graph + cycles ────────────────────────────────────────────────────────────────────────────
+
+/// Serialise a `TokenGraph` to JSON. Uses hand-rolled output to avoid pulling serde derives
+/// onto the graph structs (keeping them dependency-free for the cycle-finder bench path).
+pub fn write_graph(g: &TokenGraph) -> String {
+    let mut s = String::with_capacity(4096);
+    s.push_str("{\"schema_version\":1");
+    push_kv_u64(&mut s, "generated_at_ms", g.generated_at_ms);
+    push_kv_u64(&mut s, "window_ms", g.window_ms);
+    push_kv_u64(&mut s, "live_pools", g.live_pools as u64);
+    push_kv_u64(&mut s, "node_count", g.nodes.len() as u64);
+    push_kv_u64(&mut s, "edge_count", g.edges.len() as u64);
+
+    // Nodes
+    s.push_str(",\"nodes\":[");
+    let mut first = true;
+    for node in g.nodes.values() {
+        if !first { s.push(','); }
+        first = false;
+        s.push_str("{\"addr\":");
+        push_str_val(&mut s, &node.addr);
+        s.push_str(",\"symbol\":");
+        push_str_val(&mut s, &node.symbol);
+        s.push_str(",\"chain\":");
+        push_str_val(&mut s, node.chain);
+        s.push('}');
+    }
+    s.push(']');
+
+    // Edges
+    s.push_str(",\"edges\":[");
+    let mut first = true;
+    for e in &g.edges {
+        if !first { s.push(','); }
+        first = false;
+        s.push_str("{\"from\":");
+        push_str_val(&mut s, &e.from_sym);
+        s.push_str(",\"to\":");
+        push_str_val(&mut s, &e.to_sym);
+        s.push_str(",\"pool\":");
+        push_str_val(&mut s, &e.pool_addr_hex);
+        s.push_str(",\"chain\":");
+        push_str_val(&mut s, e.chain);
+        s.push_str(",\"kind\":");
+        push_str_val(&mut s, e.pool_kind);
+        s.push_str(",\"fee_bps\":");
+        s.push_str(&e.fee_bps.to_string());
+        s.push_str(",\"rate\":");
+        push_f64(&mut s, e.effective_rate);
+        s.push_str(",\"weight\":");
+        push_f64(&mut s, e.neg_log_weight);
+        s.push('}');
+    }
+    s.push(']');
+
+    s.push('}');
+    s
+}
+
+/// Serialise detected cycles to JSON.
+pub fn write_cycles(cycles: &[Cycle], generated_at_ms: u64, live_pools: usize) -> String {
+    let mut s = String::with_capacity(2048);
+    s.push_str("{\"schema_version\":1");
+    push_kv_u64(&mut s, "generated_at_ms", generated_at_ms);
+    push_kv_u64(&mut s, "live_pools", live_pools as u64);
+    push_kv_u64(&mut s, "count", cycles.len() as u64);
+
+    s.push_str(",\"cycles\":[");
+    let mut first_cycle = true;
+    for c in cycles {
+        if !first_cycle { s.push(','); }
+        first_cycle = false;
+        s.push_str("{\"gross_profit_bps\":");
+        push_f64(&mut s, c.gross_profit_bps);
+        s.push_str(",\"min_depth\":");
+        push_f64(&mut s, c.min_depth);
+        s.push_str(",\"hops\":");
+        s.push_str(&c.hops.to_string());
+        s.push_str(",\"cross_chain\":");
+        s.push_str(if c.cross_chain { "true" } else { "false" });
+        s.push_str(",\"path\":");
+        push_str_val(&mut s, &c.path_str);
+        s.push_str(",\"stalest_leg_ms\":");
+        s.push_str(&c.stalest_leg_ms.to_string());
+
+        s.push_str(",\"legs\":[");
+        let mut first_leg = true;
+        for l in &c.legs {
+            if !first_leg { s.push(','); }
+            first_leg = false;
+            s.push_str("{\"from\":");
+            push_str_val(&mut s, &l.from_sym);
+            s.push_str(",\"to\":");
+            push_str_val(&mut s, &l.to_sym);
+            s.push_str(",\"pool\":");
+            push_str_val(&mut s, &l.pool_addr);
+            s.push_str(",\"chain\":");
+            push_str_val(&mut s, l.chain);
+            s.push_str(",\"kind\":");
+            push_str_val(&mut s, l.pool_kind);
+            s.push_str(",\"fee_bps\":");
+            s.push_str(&l.fee_bps.to_string());
+            s.push_str(",\"rate\":");
+            push_f64(&mut s, l.rate);
+            s.push_str(",\"depth_from\":");
+            push_f64(&mut s, l.depth_from);
+            s.push('}');
+        }
+        s.push_str("]}");
+    }
+    s.push_str("]}");
+    s
+}
+
+/// Serialise two-venue inventory spreads to JSON.
+pub fn write_spreads(spreads: &[Spread], generated_at_ms: u64, live_pools: usize, bridge_fee_bps: u16) -> String {
+    let mut s = String::with_capacity(2048);
+    s.push_str("{\"schema_version\":1");
+    push_kv_u64(&mut s, "generated_at_ms", generated_at_ms);
+    push_kv_u64(&mut s, "live_pools", live_pools as u64);
+    push_kv_u64(&mut s, "bridge_fee_bps", bridge_fee_bps as u64);
+    push_kv_u64(&mut s, "count", spreads.len() as u64);
+
+    s.push_str(",\"spreads\":[");
+    let mut first = true;
+    for sp in spreads {
+        if !first { s.push(','); }
+        first = false;
+        s.push_str("{\"pair\":");
+        push_str_val(&mut s, &sp.pair);
+        s.push_str(",\"gross_bps\":");
+        push_f64(&mut s, sp.gross_bps);
+        s.push_str(",\"net_bps\":");
+        push_f64(&mut s, sp.net_bps);
+        s.push_str(",\"cross_chain\":");
+        s.push_str(if sp.cross_chain { "true" } else { "false" });
+        s.push_str(",\"min_depth\":");
+        push_f64(&mut s, sp.min_depth);
+        s.push_str(",\"stalest_ms\":");
+        s.push_str(&sp.stalest_ms.to_string());
+        for (name, l) in [("leg_sell", &sp.leg_sell), ("leg_buy", &sp.leg_buy)] {
+            s.push_str(",\"");
+            s.push_str(name);
+            s.push_str("\":{\"sell\":");
+            push_str_val(&mut s, &l.sell_sym);
+            s.push_str(",\"buy\":");
+            push_str_val(&mut s, &l.buy_sym);
+            s.push_str(",\"chain\":");
+            push_str_val(&mut s, l.chain);
+            s.push_str(",\"pool\":");
+            push_str_val(&mut s, &l.pool_addr);
+            s.push_str(",\"kind\":");
+            push_str_val(&mut s, l.pool_kind);
+            s.push_str(",\"fee_bps\":");
+            s.push_str(&l.fee_bps.to_string());
+            s.push_str(",\"rate\":");
+            push_f64(&mut s, l.rate);
+            s.push_str(",\"depth_sell\":");
+            push_f64(&mut s, l.depth_sell);
+            s.push('}');
+        }
+        s.push('}');
+    }
+    s.push_str("]}");
+    s
+}
+
+fn push_kv_u64(s: &mut String, key: &str, val: u64) {
+    s.push_str(",\"");
+    s.push_str(key);
+    s.push_str("\":");
+    s.push_str(&val.to_string());
+}
+
+fn push_str_val(s: &mut String, val: &str) {
+    s.push('"');
+    for ch in val.chars() {
+        match ch {
+            '"'  => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            '\n' => s.push_str("\\n"),
+            '\r' => s.push_str("\\r"),
+            c    => s.push(c),
+        }
+    }
+    s.push('"');
+}
+
+fn push_f64(s: &mut String, v: f64) {
+    if v.is_finite() {
+        s.push_str(&format!("{v:.8}"));
+    } else {
+        s.push_str("null");
     }
 }

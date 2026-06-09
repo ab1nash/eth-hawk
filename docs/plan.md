@@ -155,6 +155,19 @@ Gated; each only proceeds when the prior is measured. Hot paths stay isolated.
 - Live data on Base + Arbitrum is now generating real edges in the 1–100 bps,
   10s–10 min range — the 10–20-block persistence thesis is observable.
 
+### ✅ Iteration 4½ — Rolling window, token graph, cycles + spreads (observation only)
+- 45-min rolling price window per chain (`eth/window.rs`, `OBSERVER_WINDOW_MS`):
+  latest price/depth per pool, fed from `PoolState::apply()` via channel.
+- Cross-chain token graph: nodes are `(chain, token)`, pools contribute two
+  fee-adjusted edges (`-ln((1-fee)·rate)` weights); `merge_graphs()` joins chains
+  with synthetic bridge edges (whitelisted symbols only, `OBSERVER_BRIDGE_FEE_BPS`).
+- Cycle detector (`eth/graph.rs`): canonical-start DFS ≤ 5 hops, dense-index hot
+  loop (full 3-chain search ~25 ms). In-chain + cross-chain (bridge-netted) cycles.
+- Two-venue inventory spreads (`eth/spreads.rs`): same canonical pair on two
+  venues, reported as `gross_bps` (simultaneous execution, pool fees only) and
+  `net_bps` (minus one bridge round-trip for the eventual inventory rebalance).
+- HTTP: `/graph`, `/cycles`, `/spreads` (merged, cross-chain), per-chain variants.
+
 ### 🔲 Iteration 5 — Cross-chain discrepancy measurement (no trading)
 - Same asset priced across 2+ chains: log the raw spread, net against a realistic
   bridge/solver cost model (Across sync ~5-30s, Stargate async ~240s, CCTP ~15min).
@@ -164,6 +177,16 @@ Gated; each only proceeds when the prior is measured. Hot paths stay isolated.
   "actionable gap" flagged.
 - **Decision gate:** if multi-day data shows repeatable net-positive edges at
   realistic size, this is where the inventory + execution planning starts.
+
+### 🔲 Iteration 6 — CEX edges + funding/basis (future)
+- **CEX–DEX arbitrage data**: one CEX bookTicker WS feed (e.g. Binance) emitting
+  `WindowSample`s into the same window; CEX venues become graph edges
+  (deposit/withdraw replacing bridge edges), so `/cycles` and `/spreads` cover
+  CEX–DEX with zero algorithm changes. Inventory-based execution via Hummingbot
+  connectors when the execution phase starts.
+- **Funding-rate / basis arb**: long DEX spot vs short CEX perp, harvesting
+  funding. Needs perp funding-rate feeds; execution side comes free with
+  Hummingbot's perp connectors. Data collection first, same observe-only gate.
 
 ### Infra / reliability (alongside all iterations)
 - ✅ **Endpoint rotation**: `eth/endpoint.rs::EndpointPool` cycles through a
@@ -206,8 +229,8 @@ Gated; each only proceeds when the prior is measured. Hot paths stay isolated.
 - **No execution, funds, signing, or bundles** — any chain. Revisit only after
   Iterations 4–5 produce a convincing multi-day edge + an inventory/funding plan.
 - **No sandwiching, ever** (tenet 3).
-- **No mainstream-pair latency racing** (co-located bots win) and **no CEX-DEX**
-  (needs CEX inventory + private orderflow we don't have).
+- **No mainstream-pair latency racing** (co-located bots win). CEX-DEX moves from
+  non-goal to data-collection-only in Iteration 6 (execution still gated).
 - **No Solana / non-EVM** in this phase (separate VM + ingestion effort).
 
 ---

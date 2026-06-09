@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use crate::eth::labels;
 use crate::eth::ledger::{self, LedgerEvent};
 use crate::eth::reserves::ReservesEvent;
+use crate::eth::window::WindowSample;
 
 /// Resolves the per-pool and per-token metadata a `PoolState` needs to price an event. Mainnet
 /// uses the static `labels` tables (`MainnetCatalog`); each additional chain supplies its own
@@ -189,13 +190,13 @@ impl DecayTracker {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PoolKind {
+pub enum PoolKind {
     V2,
     V3,
 }
 
 impl PoolKind {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             PoolKind::V2 => "v2",
             PoolKind::V3 => "v3",
@@ -274,6 +275,8 @@ pub struct PoolState {
     /// Optional channel to the raw-reserves writer. Unlike `ledger_tx`, this fires for *every*
     /// decoded Sync/V3-Swap — resolved or not — because cycle replay needs the full census.
     reserves_tx: Option<mpsc::UnboundedSender<ReservesEvent>>,
+    /// Optional channel to the rolling price window (cycle detector feed).
+    window_tx: Option<mpsc::UnboundedSender<WindowSample>>,
     /// Per-pair decay state. Keyed by `"WETH/USDC"` (quote/base, same orientation as PoolLens).
     /// Updated each time `snapshot()` is called (once per second from the web server).
     decay_trackers: HashMap<([u8; 20], [u8; 20]), DecayTracker>,
@@ -302,6 +305,7 @@ impl PoolState {
             chain_name: "unknown",
             ledger_tx: None,
             reserves_tx: None,
+            window_tx: None,
             decay_trackers: HashMap::new(),
         }
     }
@@ -321,6 +325,12 @@ impl PoolState {
     /// (cycle replay) needs reserves for the full census, not just the curated subset.
     pub fn install_reserves_ledger(&mut self, tx: mpsc::UnboundedSender<ReservesEvent>) {
         self.reserves_tx = Some(tx);
+    }
+
+    /// Wire this state to the rolling price window (cycle detector feed). Every resolved price
+    /// update is forwarded; unresolved census pools are excluded because we need token metadata.
+    pub fn install_window(&mut self, tx: mpsc::UnboundedSender<WindowSample>) {
+        self.window_tx = Some(tx);
     }
 
     /// Wire this state up to a resolver task. Once installed, any pool that crosses
@@ -451,7 +461,7 @@ impl PoolState {
         if r0 == 0.0 || r1 == 0.0 {
             return false;
         }
-        self.apply(pool, label, token0, token1, sym0, sym1, fee_bps, r1 / r0, r0, r1, block)
+        self.apply(pool, PoolKind::V2, label, token0, token1, sym0, sym1, fee_bps, r1 / r0, r0, r1, block)
     }
 
     /// Apply a Uniswap-V3 `Swap`: `sqrtPriceX96` -> spot price. The raw price (token1 per token0
@@ -509,7 +519,7 @@ impl PoolState {
             (0.0, 0.0)
         };
 
-        self.apply(pool, label, token0, token1, sym0, sym1, fee_bps, p, r0, r1, block)
+        self.apply(pool, PoolKind::V3, label, token0, token1, sym0, sym1, fee_bps, p, r0, r1, block)
     }
 
     /// Common path: given a price as token1-per-token0, orient it so the quote is the
@@ -523,6 +533,7 @@ impl PoolState {
     fn apply(
         &mut self,
         pool: [u8; 20],
+        kind: PoolKind,
         label: String,
         tok0_addr: [u8; 20],
         tok1_addr: [u8; 20],
@@ -572,6 +583,47 @@ impl PoolState {
                 fee_bps,
             });
         }
+
+        if let Some(tx) = &self.window_tx {
+            // Convert "reserves" into *slippage-bounded tradeable depth* — the max input you
+            // can swap while moving spot price by at most `WINDOW_SLIPPAGE_BPS`. Same closed
+            // form for V2 (constant-product) and V3 within a single tick:
+            //   max_in ≈ R_in · (s / 2)
+            // where `R_in` is the sell-side reserve (real for V2, virtual-at-tick for V3).
+            //
+            // Derivation (V3, Uniswap v3 Core §6.2.1 + §6.2.3):
+            //   x_virt = L/√P,  y_virt = L·√P                  (eq 6.5, 6.6)
+            //   Δy = L·Δ√P,     Δx = L·Δ(1/√P)                 (eq 6.14, 6.16)
+            //   target √P_new = √P·√(1±s) ≈ √P·(1 ± s/2)
+            //   ⇒ Δy_max = L·√P·s/2 = y_virt·s/2,  Δx_max = x_virt·s/2.
+            // For V2 the same `R·s/2` result follows from x·y=k. Pool fee γ is *not* applied
+            // here — it's already netted into `effective_rate` upstream, so `s` is pure price
+            // impact and is the right number to compare against an arb spread.
+            //
+            // Accuracy note: V3 single-tick assumption is exact for 30bps/1% tier pools at any
+            // reasonable `s`; for tight stable pools (5bps tier, ~10bps tick spacing) the
+            // swap crosses ticks for s≳10bps, and this formula becomes a *lower bound*
+            // because concentrated stable liquidity is typically denser in adjacent ticks.
+            // Full bitmap-walking depth needs the tick-bitmap fetcher (LLD §13a TODO).
+            let s = crate::eth::window::WINDOW_SLIPPAGE_BPS as f64 / 10_000.0;
+            let factor = s / 2.0;
+            let _ = tx.send(WindowSample {
+                ts_ms:       ledger::now_ms(),
+                block,
+                pool,
+                chain:       self.chain_name,
+                pool_kind:   kind.as_str(),
+                base:        base_addr,
+                quote:       quote_addr,
+                base_sym:    base.clone(),
+                quote_sym:   quote.clone(),
+                fee_bps,
+                price,
+                depth_base:  reserve_base * factor,
+                depth_quote: reserve_quote * factor,
+            });
+        }
+
         true
     }
 

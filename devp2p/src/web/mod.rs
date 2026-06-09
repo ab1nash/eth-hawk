@@ -10,6 +10,7 @@ use crate::eth::chains::Registry;
 use crate::eth::observer::Activity;
 use crate::eth::pool::PoolState;
 use crate::eth::timesync::TimeSync;
+use crate::eth::window::PriceWindow;
 
 pub mod json;
 pub mod server;
@@ -40,11 +41,15 @@ impl Default for DiscoveryStats {
 
 #[derive(Clone)]
 pub struct WebShared {
-    pub activity: Arc<Mutex<Activity>>,
-    pub timesync: Arc<Mutex<TimeSync>>,
-    pub pools: Arc<Mutex<PoolState>>,
-    pub peers: Peers,
-    pub discovery: Arc<DiscoveryStats>,
+    pub activity:       Arc<Mutex<Activity>>,
+    pub timesync:       Arc<Mutex<TimeSync>>,
+    pub pools:          Arc<Mutex<PoolState>>,
+    pub peers:          Peers,
+    pub discovery:      Arc<DiscoveryStats>,
     /// Non-mainnet chains observed over WebSocket RPC; each carries its own `PoolState`.
-    pub chains: Registry,
+    pub chains:         Registry,
+    /// Mainnet rolling price window (fed by `PoolState::apply()` in the chain follower path).
+    pub mainnet_window: Arc<Mutex<PriceWindow>>,
+    /// Assumed one-way bridge fee for synthetic cross-chain edges (OBSERVER_BRIDGE_FEE_BPS).
+    pub bridge_fee_bps: u16,
 }

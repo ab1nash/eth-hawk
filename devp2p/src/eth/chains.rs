@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::eth::labels::addr;
 use crate::eth::pool::{Catalog, PoolState};
+use crate::eth::window::{self, PriceWindow, WINDOW_MS_DEFAULT};
 
 /// One tracked ERC-20 on a chain: `(address, symbol, decimals)`.
 pub struct TokenRow {
@@ -227,8 +228,10 @@ pub static CHAINS: &[ChainSpec] = &[
 
 /// A chain's live price state plus its spec, shared between its ingester task and the dashboard.
 pub struct ChainPools {
-    pub spec: &'static ChainSpec,
-    pub state: Arc<Mutex<PoolState>>,
+    pub spec:   &'static ChainSpec,
+    pub state:  Arc<Mutex<PoolState>>,
+    /// Rolling 45-min price window for this chain, fed by `PoolState::apply()`.
+    pub window: Arc<Mutex<PriceWindow>>,
 }
 
 /// The set of chains to run, after applying the `OBSERVER_CHAINS` filter.
@@ -241,15 +244,26 @@ pub fn init() -> Registry {
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.split(',').map(|n| n.trim().to_ascii_lowercase()).collect());
 
+    let window_ms: u64 = std::env::var("OBSERVER_WINDOW_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(WINDOW_MS_DEFAULT);
+
     let chains = CHAINS
         .iter()
         .filter(|spec| match &allow {
             Some(names) => names.iter().any(|n| n == &spec.name.to_ascii_lowercase()),
             None => true,
         })
-        .map(|spec| ChainPools {
-            spec,
-            state: Arc::new(Mutex::new(PoolState::with_catalog(Box::new(spec)))),
+        .map(|spec| {
+            let (win_tx, win_arc) = window::spawn(window_ms);
+            let mut state = PoolState::with_catalog(Box::new(spec));
+            state.install_window(win_tx);
+            ChainPools {
+                spec,
+                state:  Arc::new(Mutex::new(state)),
+                window: win_arc,
+            }
         })
         .collect();
     Arc::new(chains)

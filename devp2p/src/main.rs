@@ -20,6 +20,7 @@ use devp2p::discv4::{self, Candidate, Seed};
 use devp2p::eth::observer::Activity;
 use devp2p::eth::pool::PoolState;
 use devp2p::eth::timesync::TimeSync;
+use devp2p::eth::window;
 use devp2p::eth::protocol::{mainnet_fork_hash, status_payload, STATUS};
 use devp2p::dotenv;
 use devp2p::eth::{chain, chains, ingest, ledger, reserves, resolver, session};
@@ -193,9 +194,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // Mainnet's PoolState benefits from the same warm-cache + resolver pipeline (the devp2p
     // chain-follower discovers tons of unknown pools via receipts). We use a synthetic chain
     // name "Ethereum" for the cache file and skip the WebSocket-ingester wiring above.
+    let window_ms: u64 = std::env::var("OBSERVER_WINDOW_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(window::WINDOW_MS_DEFAULT);
+    let (mainnet_win_tx, mainnet_win) = window::spawn(window_ms);
     {
         let mut s = shared.pools.lock().unwrap();
         s.set_chain_name("Ethereum");
+        s.install_window(mainnet_win_tx);
         if ledger_enabled {
             s.install_ledger(ledger::spawn("Ethereum", &ledger_dir));
         }
@@ -217,13 +224,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // Start the dashboard data server (non-fatal if port is unavailable).
+    let bridge_fee_bps: u16 = std::env::var("OBSERVER_BRIDGE_FEE_BPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5);
     let web_shared = WebShared {
-        activity: shared.activity.clone(),
-        timesync: shared.timesync.clone(),
-        pools: shared.pools.clone(),
-        peers: shared.peers.clone(),
-        discovery: shared.discovery.clone(),
-        chains: chains.clone(),
+        activity:       shared.activity.clone(),
+        timesync:       shared.timesync.clone(),
+        pools:          shared.pools.clone(),
+        peers:          shared.peers.clone(),
+        discovery:      shared.discovery.clone(),
+        chains:         chains.clone(),
+        mainnet_window: mainnet_win,
+        bridge_fee_bps,
     };
     tokio::spawn(web::server::serve(web_shared, shutdown_rx.clone()));
 
